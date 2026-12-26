@@ -245,7 +245,16 @@ async function run() {
     const ocSnap = await reqJson(port, 'GET', `/v1/sessions/opencode/${ocSid}/messages`, { token });
     assert.equal(ocSnap.json.messages[0].attachments.length, 1);
     assert.match(ocSnap.json.messages.at(-1).text, /Done running tool/);
-    console.log('PASS 4. OpenCode ACP E2E (attachment + approval + streaming + rename)');
+
+    // OpenCode ACP 2.6+: models come from configOptions[], and model changes use session/set_config_option.
+    const ocEng = await reqJson(port, 'GET', '/v1/engines', { token });
+    const ocInfo = ocEng.json.engines.find((e) => e.id === 'opencode');
+    assert.deepEqual(ocInfo.models.map((m) => m.id), ['anthropic/claude-sonnet-4', 'anthropic/claude-haiku-4']);
+    assert.equal(ocSess.json.session.model, 'anthropic/claude-sonnet-4');
+    const ocModelRes = await reqJson(port, 'POST', `/v1/sessions/opencode/${ocSid}/model`, { token, body: { model: 'anthropic/claude-haiku-4' } });
+    assert.equal(ocModelRes.status, 200);
+    assert.equal(ocModelRes.json.session.model, 'anthropic/claude-haiku-4');
+    console.log('PASS 4. OpenCode ACP E2E (attachment + approval + streaming + rename + configOptions models)');
 
     // 5. Codex app-server E2E (approval + mode/model + rename + delete)
     await reqJson(port, 'POST', '/v1/engines/codex/start', { token, body: { cwd: workDir, mode: 'auto' } });
