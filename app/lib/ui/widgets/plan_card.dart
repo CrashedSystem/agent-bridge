@@ -1,0 +1,102 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/models.dart';
+import '../../theme/app_theme.dart';
+
+class PlanCard extends StatefulWidget {
+  const PlanCard({super.key, required this.items});
+
+  final List<PlanItem> items;
+
+  @override
+  State<PlanCard> createState() => _PlanCardState();
+}
+
+class _PlanCardState extends State<PlanCard> {
+  bool _expanded = true;
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.items.isEmpty) return const SizedBox.shrink();
+    final ext = MistThemeExt.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final doneCount = widget.items.where((i) => i.status == 'completed').length;
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
+      decoration: BoxDecoration(
+        color: ext.cardFill,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: ext.hairline, width: 0.8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              child: Row(
+                children: [
+                  Icon(Icons.checklist_rounded, size: 16, color: scheme.primary),
+                  const SizedBox(width: 8),
+                  Text(
+                    '실행 계획 ($doneCount/${widget.items.length})',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                  ),
+                  const Spacer(),
+                  Icon(
+                    _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                    size: 18,
+                    color: ext.faint,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_expanded)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  for (final item in widget.items)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 5),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (item.status == 'completed')
+                            Icon(Icons.check_circle_rounded, size: 15, color: ext.ok)
+                          else if (item.status == 'in_progress')
+                            SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                            )
+                          else
+                            Icon(Icons.radio_button_unchecked_rounded, size: 15, color: ext.faint),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              item.content,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                height: 1.35,
+                                color: item.status == 'completed' ? ext.faint : null,
+                                decoration: item.status == 'completed' ? TextDecoration.lineThrough : null,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}

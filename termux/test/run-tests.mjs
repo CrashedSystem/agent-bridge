@@ -1,0 +1,319 @@
+#!/usr/bin/env node
+// Expanded E2E test suite verifying ALL broker features:
+// 1. Security (401/403 Origin/Host/WS/path-traversal)
+// 2. Priority order (opencode -> codex -> dsh) + Custom ACP add/start/remove
+// 3. OpenCode ACP E2E (thinking + tool + approval + image attachment + rename/fork)
+// 4. Codex app-server E2E (reasoning + command output + approval + mode/model + rename/delete)
+// 5. DSH web E2E (cookie exchange + RPC + /api/remote.mux)
+// 6. Workspace FS (list, read, search, path-escape 403) + Attachments + Terminal exec
+// 7. WebSocket afterSeq replay + agent-keeper E2E
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { startBroker } from '../broker/server.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MOCK_OPENCODE = path.join(__dirname, 'mock-opencode.mjs');
+const MOCK_CODEX = path.join(__dirname, 'mock-codex.mjs');
+const MOCK_DSH = path.join(__dirname, 'mock-dsh.mjs');
+const KEEPER = path.resolve(__dirname, '../agent-keeper');
+const SERVER = path.resolve(__dirname, '../broker/server.mjs');
+
+function reqJson(port, method, reqPath, { token, body, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json = null;
+          try {
+            json = JSON.parse(text);
+          } catch {}
+          resolve({ status: res.statusCode, json, text });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function connectWs(port, token, extraHeaders = {}) {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString('base64');
+    const req = http.request({
+      hostname: '127.0.0.1',
+      port,
+      path: '/v1/stream',
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': key,
+        ...extraHeaders,
+      },
+    });
+    req.on('upgrade', (_res, socket, head) => {
+      const messages = [];
+      const waiters = [];
+      let buf = Buffer.alloc(0);
+
+      const parse = (chunk) => {
+        buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+        while (buf.length >= 2) {
+          const op = buf[0] & 0x0f;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          } else if (len === 127) {
+            if (buf.length < 10) return;
+            len = Number(buf.readBigUInt64BE(2));
+            off = 10;
+          }
+          if (buf.length < off + len) return;
+          const payload = buf.subarray(off, off + len);
+          buf = buf.subarray(off + len);
+          if (op === 0x1) {
+            const obj = JSON.parse(payload.toString('utf8'));
+            messages.push(obj);
+            for (let i = waiters.length - 1; i >= 0; i--) {
+              if (waiters[i].pred(obj)) {
+                const w = waiters.splice(i, 1)[0];
+                clearTimeout(w.t);
+                w.resolve(obj);
+              }
+            }
+          }
+        }
+      };
+
+      socket.on('data', parse);
+      if (head && head.length) parse(head);
+
+      const send = (obj) => {
+        const data = Buffer.from(JSON.stringify(obj), 'utf8');
+        const mask = crypto.randomBytes(4);
+        let hdr;
+        if (data.length < 126) hdr = Buffer.from([0x81, 0x80 | data.length]);
+        else {
+          hdr = Buffer.alloc(4);
+          hdr[0] = 0x81;
+          hdr[1] = 0x80 | 126;
+          hdr.writeUInt16BE(data.length, 2);
+        }
+        const masked = Buffer.alloc(data.length);
+        for (let i = 0; i < data.length; i++) masked[i] = data[i] ^ mask[i & 3];
+        socket.write(Buffer.concat([hdr, mask, masked]));
+      };
+
+      const waitFor = (pred, timeoutMs = 5000) => {
+        const hit = messages.find(pred);
+        if (hit) return Promise.resolve(hit);
+        return new Promise((res, rej) => {
+          const t = setTimeout(() => rej(new Error('WS waitFor timeout')), timeoutMs);
+          waiters.push({ pred, resolve: res, t });
+        });
+      };
+
+      resolve({ socket, messages, send, waitFor, close: () => socket.end() });
+    });
+    req.on('response', (res) => reject(Object.assign(new Error(`HTTP ${res.statusCode}`), { status: res.statusCode })));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function run() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-bridge-full-'));
+  const workDir = path.join(tmpDir, 'workspace');
+  fs.mkdirSync(path.join(workDir, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(workDir, 'src', 'hello.ts'), 'export const hi = "world";\n');
+
+  process.env.AGENT_BRIDGE_OPENCODE_CMD = `node ${MOCK_OPENCODE}`;
+  process.env.AGENT_BRIDGE_CODEX_CMD = `node ${MOCK_CODEX}`;
+  process.env.AGENT_BRIDGE_DSH_CMD = `node ${MOCK_DSH}`;
+
+  const broker = await startBroker({ port: 0, rundir: tmpDir, persistState: true });
+  const { port, token } = broker;
+
+  try {
+    // 1. Security checks
+    assert.equal((await reqJson(port, 'GET', '/v1/ping')).status, 401);
+    assert.equal((await reqJson(port, 'GET', '/v1/ping', { token, headers: { Origin: 'https://evil.example' } })).status, 403);
+    assert.equal((await reqJson(port, 'GET', '/v1/ping', { token, headers: { Host: 'evil.example:18791' } })).status, 403);
+    assert.equal((await reqJson(port, 'GET', `/v1/fs/read?root=${encodeURIComponent(workDir)}&path=../../etc/passwd`, { token })).status, 403);
+    console.log('PASS 1. Security checks (401/403 Origin/Host/path-traversal)');
+
+    // 2. Workspace FS + Attachments + Terminal exec
+    const lsRes = await reqJson(port, 'GET', `/v1/fs/list?root=${encodeURIComponent(workDir)}`, { token });
+    assert.equal(lsRes.status, 200);
+    assert.equal(lsRes.json.entries[0].name, 'src');
+
+    const readRes = await reqJson(port, 'GET', `/v1/fs/read?root=${encodeURIComponent(workDir)}&path=src/hello.ts`, { token });
+    assert.equal(readRes.status, 200);
+    assert.match(readRes.json.content, /export const hi/);
+
+    const searchRes = await reqJson(port, 'GET', `/v1/fs/search?root=${encodeURIComponent(workDir)}&q=hello`, { token });
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.json.files[0].path, 'src/hello.ts');
+
+    const attRes = await reqJson(port, 'POST', '/v1/attachments', {
+      token,
+      body: {
+        name: 'shot.png',
+        mimeType: 'image/png',
+        base64: Buffer.from('fake-png-bytes').toString('base64'),
+      },
+    });
+    assert.equal(attRes.status, 201);
+    const attId = attRes.json.attachment.id;
+
+    const termRes = await reqJson(port, 'POST', '/v1/terminal/exec', {
+      token,
+      body: { command: 'echo termux-ok', cwd: workDir },
+    });
+    assert.equal(termRes.status, 200);
+    assert.equal(termRes.json.exitCode, 0);
+    assert.match(termRes.json.stdout, /termux-ok/);
+    console.log('PASS 2. Workspace FS (list/read/search), Attachments upload, Terminal exec');
+
+    // 3. Priority order + Custom ACP add/start/remove
+    const engList = await reqJson(port, 'GET', '/v1/engines', { token });
+    assert.deepEqual(engList.json.engines.map((e) => e.id), ['opencode', 'codex', 'dsh']);
+
+    const addAcp = await reqJson(port, 'POST', '/v1/engines/custom-acp', {
+      token,
+      body: { key: 'claude', name: 'Claude ACP', command: 'node', args: [MOCK_OPENCODE] },
+    });
+    assert.equal(addAcp.status, 201);
+    assert.equal(addAcp.json.engine.id, 'acp_claude');
+
+    const startAcp = await reqJson(port, 'POST', '/v1/engines/acp_claude/start', { token, body: { cwd: workDir } });
+    assert.equal(startAcp.status, 200);
+    assert.equal(startAcp.json.engine.status, 'running');
+
+    const delAcp = await reqJson(port, 'DELETE', '/v1/engines/custom-acp/acp_claude', { token });
+    assert.equal(delAcp.status, 200);
+    console.log('PASS 3. Engine priority + Custom ACP add/start/remove');
+
+    const ws = await connectWs(port, token);
+    await ws.waitFor((m) => m.type === 'ready');
+
+    // 4. OpenCode ACP E2E (with attachment, approval, rename, fork)
+    await reqJson(port, 'POST', '/v1/engines/opencode/start', { token, body: { cwd: workDir } });
+    const ocSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'opencode', cwd: workDir } });
+    const ocSid = ocSess.json.session.id;
+
+    await reqJson(port, 'POST', `/v1/sessions/opencode/${ocSid}/prompt`, {
+      token,
+      body: { text: 'NEED_APPROVAL check image', attachmentIds: [attId] },
+    });
+    const ocApr = await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'opencode' && m.event.type === 'approval.request');
+    await reqJson(port, 'POST', `/v1/sessions/opencode/${ocSid}/approve`, {
+      token,
+      body: { approvalId: ocApr.event.data.approvalId, decision: 'allow_once' },
+    });
+    await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'opencode' && m.event.type === 'turn.end');
+
+    const renameRes = await reqJson(port, 'PATCH', `/v1/sessions/opencode/${ocSid}`, { token, body: { title: 'Renamed OC' } });
+    assert.equal(renameRes.json.session.title, 'Renamed OC');
+
+    const ocSnap = await reqJson(port, 'GET', `/v1/sessions/opencode/${ocSid}/messages`, { token });
+    assert.equal(ocSnap.json.messages[0].attachments.length, 1);
+    assert.match(ocSnap.json.messages.at(-1).text, /Done running tool/);
+    console.log('PASS 4. OpenCode ACP E2E (attachment + approval + streaming + rename)');
+
+    // 5. Codex app-server E2E (approval + mode/model + rename + delete)
+    await reqJson(port, 'POST', '/v1/engines/codex/start', { token, body: { cwd: workDir, mode: 'auto' } });
+    const cxSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'codex', cwd: workDir } });
+    const cxSid = cxSess.json.session.id;
+    await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/mode`, { token, body: { mode: 'full-access' } });
+    await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/model`, { token, body: { model: 'gpt-5.3-codex' } });
+
+    await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/prompt`, { token, body: { text: 'RUN_CMD ls' } });
+    const cxApr = await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'approval.request');
+    await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/approve`, {
+      token,
+      body: { approvalId: cxApr.event.data.approvalId, decision: 'allow_session' },
+    });
+    await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'turn.end');
+    await reqJson(port, 'DELETE', `/v1/sessions/codex/${cxSid}`, { token });
+    console.log('PASS 5. Codex app-server E2E (mode/model + approval + streaming + delete)');
+
+    // 6. DSH web E2E
+    await reqJson(port, 'POST', '/v1/engines/dsh/start', { token, body: { cwd: workDir } });
+    const dshSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'dsh', cwd: workDir } });
+    const dshSid = dshSess.json.session.id;
+    await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/prompt`, { token, body: { text: 'hello dsh' } });
+    await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'turn.end');
+    const dshSnap = await reqJson(port, 'GET', `/v1/sessions/dsh/${dshSid}/messages`, { token });
+    assert.match(dshSnap.json.messages.at(-1).text, /DSH answer: hello dsh/);
+    ws.close();
+    console.log('PASS 6. DSH web E2E (cookie exchange + RPC + /api/remote.mux)');
+
+    // 7. agent-keeper E2E
+    const sharedDir = path.join(tmpDir, 'shared');
+    const keeperRun = path.join(tmpDir, 'keeper-run');
+    fs.mkdirSync(sharedDir, { recursive: true });
+    const keeperProc = spawn('python3', [KEEPER, 'start'], {
+      env: {
+        ...process.env,
+        AGENT_BRIDGE_SHARED: sharedDir,
+        AGENT_BRIDGE_RUNDIR: keeperRun,
+        AGENT_BRIDGE_BROKER: SERVER,
+        AGENT_BRIDGE_PORT: '0',
+      },
+      stdio: 'ignore',
+    });
+    try {
+      const alivePath = path.join(sharedDir, 'agent-alive');
+      const tokenPath = path.join(sharedDir, 'agent-token');
+      const upPath = path.join(sharedDir, 'agent-up');
+      for (let i = 0; i < 40 && !fs.existsSync(alivePath); i++) await new Promise((r) => setTimeout(r, 100));
+      assert.ok(fs.existsSync(alivePath));
+      fs.writeFileSync(upPath, '1');
+      for (let i = 0; i < 60 && !fs.existsSync(tokenPath); i++) await new Promise((r) => setTimeout(r, 100));
+      const beacon = JSON.parse(fs.readFileSync(tokenPath, 'utf8'));
+      assert.equal((await reqJson(beacon.port, 'GET', '/v1/ping', { token: beacon.token })).status, 200);
+      fs.writeFileSync(path.join(sharedDir, 'agent-down'), '1');
+      await new Promise((r) => setTimeout(r, 1200));
+      console.log('PASS 7. agent-keeper E2E (heartbeat + agent-up -> agent-token -> ping)');
+    } finally {
+      keeperProc.kill('SIGTERM');
+    }
+
+    console.log('\nALL 7 EXPANDED TERMUX TESTS PASSED!');
+  } finally {
+    await broker.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+run().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

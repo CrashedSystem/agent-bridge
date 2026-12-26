@@ -1,0 +1,119 @@
+#!/usr/bin/env node
+// Mock OpenCode ACP server (`opencode acp`) for automated E2E tests.
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n');
+
+let pendingPerm = null;
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  // Response to our permission request
+  if (msg.id && !msg.method && pendingPerm && msg.id === pendingPerm.rpcId) {
+    const p = pendingPerm;
+    pendingPerm = null;
+    const allowed = msg.result?.outcome?.outcome === 'selected' && !String(msg.result?.outcome?.optionId).includes('reject');
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: p.sessionId,
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc_1',
+          status: allowed ? 'completed' : 'failed',
+          content: [{ type: 'text', text: allowed ? 'ran ok: hello' : 'denied by user' }],
+        },
+      },
+    });
+    send({
+      method: 'session/update',
+      params: {
+        sessionId: p.sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: allowed ? 'Done running tool.' : 'Tool was denied.' },
+        },
+      },
+    });
+    send({ id: p.promptRpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 12, outputTokens: 8 } } });
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  } else if (msg.method === 'session/new') {
+    const sessionId = 'oc_sess_1';
+    send({
+      id: msg.id,
+      result: {
+        sessionId,
+        models: {
+          currentModelId: 'anthropic/claude-sonnet-4',
+          availableModels: [{ modelId: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' }],
+        },
+      },
+    });
+    send({
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'compact', description: 'Compact session context' }],
+        },
+      },
+    });
+  } else if (msg.method === 'session/prompt') {
+    const sid = msg.params.sessionId;
+    const text = msg.params.prompt?.[0]?.text || '';
+    send({
+      method: 'session/update',
+      params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning response...' } } },
+    });
+    if (text.includes('NEED_APPROVAL')) {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc_1',
+            kind: 'bash',
+            title: 'Run shell command',
+            rawInput: { command: 'echo hello' },
+            status: 'in_progress',
+          },
+        },
+      });
+      pendingPerm = { rpcId: 9001, sessionId: sid, promptRpcId: msg.id };
+      send({
+        id: 9001,
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { toolCallId: 'tc_1', kind: 'bash', title: 'echo hello', rawInput: { command: 'echo hello' } },
+          options: [
+            { optionId: 'allow_once', kind: 'allow_once', name: 'Allow once' },
+            { optionId: 'allow_always', kind: 'allow_always', name: 'Always' },
+            { optionId: 'reject_once', kind: 'reject_once', name: 'Reject' },
+          ],
+        },
+      });
+    } else {
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `OpenCode echo: ${text}` } } },
+      });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
+    }
+  } else if (msg.method === 'session/cancel') {
+    if (pendingPerm) {
+      const p = pendingPerm;
+      pendingPerm = null;
+      send({ id: p.promptRpcId, result: { stopReason: 'cancelled' } });
+    }
+  }
+});

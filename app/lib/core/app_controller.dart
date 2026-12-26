@@ -1,0 +1,839 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../theme/palette.dart';
+import 'broker_boot.dart';
+import 'broker_client.dart';
+import 'models.dart';
+import 'platform_bridge.dart';
+
+class AppController extends ChangeNotifier {
+  AppController({
+    PlatformBridge? platform,
+    SharedChannel? sharedChannel,
+  })  : platform = platform ?? PlatformBridge(),
+        shared = sharedChannel ?? SharedChannel();
+
+  final PlatformBridge platform;
+  final SharedChannel shared;
+
+  // Boot & connection state
+  BootPhase bootPhase = BootPhase.connecting;
+  String bootDetail = 'Connecting to Termux broker...';
+  bool termuxInstalled = true;
+  bool wsConnected = false;
+  BrokerClient? _client;
+  StreamSubscription<Map<String, Object?>>? _streamSub;
+  StreamSubscription<bool>? _wsSub;
+  bool _booting = false;
+  bool _leftApp = false;
+  bool _waitingRetry = false;
+  bool _keepAliveActive = false;
+
+  // Domain state
+  List<EngineInfo> engines = const [];
+  String activeEngineId = 'opencode'; // Priority 1 default
+  List<SessionSummary> sessions = const [];
+  String? activeSessionId;
+  List<ChatMessage> messages = [];
+  List<SlashCommand> slashCommands = const [];
+  List<PlanItem> planItems = const [];
+  List<ApprovalRequest> pendingApprovals = [];
+  List<AttachmentMeta> draftAttachments = [];
+  String? latestDiff;
+  UsageStats? sessionUsage;
+  String defaultCwd = '/sdcard';
+  String? bannerError;
+  bool engineActionBusy = false;
+  bool uploadingAttachment = false;
+
+  // Appearance & behavior preferences
+  ThemeMode themeMode = ThemeMode.system;
+  AccentPreset accent = AccentPreset.mistBlue;
+  bool glassBlur = true;
+  bool keepAliveDuringTurn = true;
+
+  BrokerCredentials? get credentials => _client?.credentials;
+  BrokerClient? get client => _client;
+
+  EngineInfo? get activeEngine {
+    for (final e in engines) {
+      if (e.id == activeEngineId) return e;
+    }
+    return engines.isNotEmpty ? engines.first : null;
+  }
+
+  SessionSummary? get activeSession {
+    if (activeSessionId == null) return null;
+    for (final s in sessions) {
+      if (s.engine == activeEngineId && s.id == activeSessionId) return s;
+    }
+    return null;
+  }
+
+  bool get isStreaming => messages.any((m) => m.isStreaming);
+
+  Future<void> init() async {
+    await _loadPrefs();
+    termuxInstalled = await platform.isTermuxInstalled();
+    await boot();
+  }
+
+  Future<void> _loadPrefs() async {
+    final p = await platform.readPrefs();
+    final modeStr = p['themeMode'] as String?;
+    themeMode = switch (modeStr) {
+      'light' => ThemeMode.light,
+      'dark' => ThemeMode.dark,
+      _ => ThemeMode.system,
+    };
+    final accentStr = p['accent'] as String?;
+    accent = AccentPreset.values.firstWhere(
+      (a) => a.name == accentStr,
+      orElse: () => AccentPreset.mistBlue,
+    );
+    if (p['glassBlur'] is bool) glassBlur = p['glassBlur'] as bool;
+    if (p['keepAliveDuringTurn'] is bool) keepAliveDuringTurn = p['keepAliveDuringTurn'] as bool;
+    if (p['defaultCwd'] is String && (p['defaultCwd'] as String).isNotEmpty) {
+      defaultCwd = p['defaultCwd'] as String;
+    }
+    notifyListeners();
+  }
+
+  Future<void> _savePrefs() async {
+    await platform.savePrefs({
+      'themeMode': themeMode.name,
+      'accent': accent.name,
+      'glassBlur': glassBlur,
+      'keepAliveDuringTurn': keepAliveDuringTurn,
+      'defaultCwd': defaultCwd,
+    });
+  }
+
+  void setThemeMode(ThemeMode mode) {
+    themeMode = mode;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setAccent(AccentPreset preset) {
+    accent = preset;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setGlassBlur(bool value) {
+    glassBlur = value;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setKeepAliveDuringTurn(bool value) {
+    keepAliveDuringTurn = value;
+    if (!value) _syncKeepAlive();
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setDefaultCwd(String cwd) {
+    if (cwd.trim().isEmpty) return;
+    defaultCwd = cwd.trim();
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void noteLeftApp() {
+    _leftApp = true;
+  }
+
+  Future<void> onAppResumed() async {
+    if (_leftApp) {
+      _leftApp = false;
+      if (!_booting && _waitingRetry && bootPhase != BootPhase.ready) {
+        _waitingRetry = false;
+        await boot();
+        return;
+      }
+    }
+    if (bootPhase == BootPhase.ready && _client != null && !wsConnected) {
+      _client!.connectStream();
+      await refreshAll();
+    }
+  }
+
+  Future<void> boot() async {
+    if (_booting) return;
+    _booting = true;
+    _waitingRetry = false;
+    bootPhase = BootPhase.connecting;
+    bootDetail = 'Checking saved Termux broker...';
+    notifyListeners();
+
+    try {
+      final stored = await platform.readCredentials();
+      if (stored != null) {
+        if (await _tryConnect(stored, deleteSharedBeacon: false)) {
+          _booting = false;
+          return;
+        }
+      }
+
+      final hasPerm = await platform.hasAllFilesAccess();
+      if (!hasPerm) {
+        bootPhase = BootPhase.storageBlocked;
+        bootDetail = 'All-files access is needed to wake Termux via /sdcard/Download.';
+        _waitingRetry = true;
+        _booting = false;
+        notifyListeners();
+        return;
+      }
+
+      bootDetail = 'Waking Termux broker...';
+      notifyListeners();
+      if (!shared.requestStart()) {
+        bootPhase = BootPhase.storageBlocked;
+        bootDetail = 'Could not write /sdcard/Download/agent-up.';
+        _waitingRetry = true;
+        _booting = false;
+        notifyListeners();
+        return;
+      }
+
+      for (int attempt = 0; attempt < 15; attempt++) {
+        final beacon = shared.readBeacon();
+        if (beacon != null) {
+          if (await _tryConnect(beacon, deleteSharedBeacon: true)) {
+            _booting = false;
+            return;
+          }
+        }
+        if (attempt == 4) shared.requestStart();
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+      }
+
+      if (!shared.keeperAlive()) {
+        bootPhase = BootPhase.keeperMissing;
+        bootDetail = 'Termux keeper is asleep or not installed yet.';
+      } else {
+        bootPhase = BootPhase.daemonSlow;
+        bootDetail = 'Keeper is alive, but broker did not respond in time.';
+      }
+      _waitingRetry = true;
+    } finally {
+      _booting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<String?> connectManual(String rawInput) async {
+    final trimmed = rawInput.trim();
+    if (trimmed.isEmpty) return 'Paste token JSON or port:token';
+
+    BrokerCredentials? creds;
+    if (trimmed.startsWith('{')) {
+      try {
+        final map = (jsonDecode(trimmed) as Map).cast<String, Object?>();
+        creds = BrokerCredentials.fromStoredJson(map);
+      } catch (_) {}
+    } else if (trimmed.contains(':')) {
+      final parts = trimmed.split(':');
+      final port = int.tryParse(parts[0].trim());
+      final tok = parts.sublist(1).join(':').trim();
+      if (port != null && port >= 1024 && port <= 65535 && tok.length >= 16) {
+        creds = BrokerCredentials(host: '127.0.0.1', port: port, token: tok);
+      }
+    } else if (trimmed.length >= 16) {
+      creds = BrokerCredentials(host: '127.0.0.1', port: 18791, token: trimmed);
+    }
+
+    if (creds == null) {
+      return 'Invalid format. Expected JSON or "<port>:<token>" (127.0.0.1 only).';
+    }
+
+    final ok = await _tryConnect(creds, deleteSharedBeacon: false);
+    if (!ok) return 'Could not authenticate with 127.0.0.1:${creds.port}.';
+    return null;
+  }
+
+  Future<bool> _tryConnect(BrokerCredentials creds, {required bool deleteSharedBeacon}) async {
+    final candidate = BrokerClient(creds);
+    try {
+      final pingRes = await candidate.ping();
+      if (pingRes['ok'] != true) {
+        await candidate.dispose();
+        return false;
+      }
+      if (pingRes['cwd'] is String && defaultCwd == '/sdcard') {
+        defaultCwd = pingRes['cwd'] as String;
+      }
+      await platform.saveCredentials(creds);
+      if (deleteSharedBeacon) shared.deleteBeacon();
+
+      await _attachClient(candidate);
+      bootPhase = BootPhase.ready;
+      bootDetail = 'Connected';
+      bannerError = null;
+      notifyListeners();
+      await refreshAll();
+      return true;
+    } catch (_) {
+      await candidate.dispose();
+      return false;
+    }
+  }
+
+  Future<void> _attachClient(BrokerClient next) async {
+    await _streamSub?.cancel();
+    await _wsSub?.cancel();
+    await _client?.dispose();
+    _client = next;
+
+    _wsSub = next.wsConnected.listen((connected) {
+      wsConnected = connected;
+      notifyListeners();
+    });
+    _streamSub = next.stream.listen(_onBrokerMessage);
+    next.connectStream();
+  }
+
+  Future<void> refreshAll() async {
+    final c = _client;
+    if (c == null) return;
+    try {
+      engines = await c.listEngines();
+      sessions = await c.listSessions();
+      if (engines.isNotEmpty && !engines.any((e) => e.id == activeEngineId)) {
+        activeEngineId = engines.first.id;
+      }
+      if (activeSessionId != null) {
+        await openSession(activeEngineId, activeSessionId!);
+      }
+      bannerError = null;
+    } on BrokerHttpException catch (e) {
+      if (e.statusCode == 401) {
+        await disconnectAndReset();
+        return;
+      }
+      bannerError = e.message;
+    } catch (e) {
+      bannerError = '$e';
+    }
+    notifyListeners();
+  }
+
+  Future<void> selectEngine(String engineId) async {
+    if (activeEngineId == engineId) return;
+    activeEngineId = engineId;
+    final matching = sessions.where((s) => s.engine == engineId).toList();
+    if (matching.isNotEmpty) {
+      await openSession(engineId, matching.first.id);
+    } else {
+      activeSessionId = null;
+      messages = [];
+      slashCommands = const [];
+      planItems = const [];
+      pendingApprovals = [];
+      latestDiff = null;
+      sessionUsage = null;
+    }
+    notifyListeners();
+  }
+
+  Future<void> startEngine(String engineId, {String? mode}) async {
+    final c = _client;
+    if (c == null) return;
+    engineActionBusy = true;
+    bannerError = null;
+    notifyListeners();
+    try {
+      _upsertEngine(await c.startEngine(engineId, cwd: defaultCwd, mode: mode));
+    } catch (e) {
+      bannerError = '$engineId start failed: $e';
+    } finally {
+      engineActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopEngine(String engineId) async {
+    final c = _client;
+    if (c == null) return;
+    engineActionBusy = true;
+    notifyListeners();
+    try {
+      _upsertEngine(await c.stopEngine(engineId));
+    } catch (e) {
+      bannerError = '$engineId stop failed: $e';
+    } finally {
+      engineActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> restartEngine(String engineId, {String? mode}) async {
+    final c = _client;
+    if (c == null) return;
+    engineActionBusy = true;
+    notifyListeners();
+    try {
+      _upsertEngine(await c.restartEngine(engineId, cwd: defaultCwd, mode: mode));
+    } catch (e) {
+      bannerError = '$engineId restart failed: $e';
+    } finally {
+      engineActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> addCustomAcp({
+    required String key,
+    required String name,
+    required String command,
+    required List<String> args,
+  }) async {
+    final c = _client;
+    if (c == null) return;
+    engines = await c.addCustomAcp(key: key, name: name, command: command, args: args);
+    notifyListeners();
+  }
+
+  Future<void> removeCustomAcp(String id) async {
+    final c = _client;
+    if (c == null) return;
+    engines = await c.removeCustomAcp(id);
+    if (activeEngineId == id && engines.isNotEmpty) {
+      activeEngineId = engines.first.id;
+    }
+    notifyListeners();
+  }
+
+  Future<List<String>> fetchEngineLogs(String engineId) async {
+    final c = _client;
+    if (c == null) return const [];
+    try {
+      return await c.getLogs(engineId);
+    } catch (e) {
+      return ['[error fetching logs: $e]'];
+    }
+  }
+
+  Future<void> rotateToken() async {
+    final c = _client;
+    if (c == null) return;
+    try {
+      await c.rotateToken();
+      await platform.saveCredentials(c.credentials);
+      c.connectStream();
+      bannerError = null;
+    } catch (e) {
+      bannerError = 'Token rotate failed: $e';
+    }
+    notifyListeners();
+  }
+
+  // Attachments
+  Future<void> pickAndUploadAttachment({String mime = 'image/*'}) async {
+    final c = _client;
+    if (c == null) return;
+    final picked = await platform.pickAttachment(mime: mime);
+    if (picked == null || picked.base64.isEmpty) return;
+
+    uploadingAttachment = true;
+    bannerError = null;
+    notifyListeners();
+    try {
+      final meta = await c.uploadAttachment(
+        name: picked.name,
+        mimeType: picked.mimeType,
+        base64: picked.base64,
+      );
+      draftAttachments = [...draftAttachments, meta];
+    } catch (e) {
+      bannerError = 'Attachment upload failed: $e';
+    } finally {
+      uploadingAttachment = false;
+      notifyListeners();
+    }
+  }
+
+  void removeDraftAttachment(String id) {
+    draftAttachments = draftAttachments.where((a) => a.id != id).toList();
+    notifyListeners();
+  }
+
+  // Workspace search for @mention autocomplete
+  Future<List<FsEntry>> searchWorkspaceFiles(String query) async {
+    final c = _client;
+    if (c == null) return const [];
+    try {
+      return await c.searchFiles(activeSession?.cwd ?? defaultCwd, query, limit: 15);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  // Sessions
+  Future<void> createNewSession({String? engineId, String? cwd}) async {
+    final c = _client;
+    if (c == null) return;
+    final targetEngine = engineId ?? activeEngineId;
+    activeEngineId = targetEngine;
+    engineActionBusy = true;
+    bannerError = null;
+    notifyListeners();
+    try {
+      final created = await c.createSession(targetEngine, cwd: cwd ?? defaultCwd);
+      sessions = [created, ...sessions.where((s) => s.key != created.key)];
+      await openSession(targetEngine, created.id);
+      engines = await c.listEngines();
+    } catch (e) {
+      bannerError = 'Could not create $targetEngine session: $e';
+    } finally {
+      engineActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> openSession(String engineId, String sessionId) async {
+    final c = _client;
+    if (c == null) return;
+    activeEngineId = engineId;
+    activeSessionId = sessionId;
+    try {
+      final snap = await c.getSessionMessages(engineId, sessionId);
+      messages = List<ChatMessage>.from(snap.messages);
+      slashCommands = snap.commands;
+      planItems = snap.plan;
+      pendingApprovals = List<ApprovalRequest>.from(snap.pendingApprovals);
+      latestDiff = snap.diff;
+      sessionUsage = snap.usage;
+      _upsertSession(snap.session);
+      c.trackSubscription(engineId, sessionId, afterSeq: snap.lastSeq);
+      _syncKeepAlive();
+    } catch (e) {
+      bannerError = 'Failed to load session: $e';
+    }
+    notifyListeners();
+  }
+
+  Future<void> renameSession(String engineId, String sessionId, String title) async {
+    final c = _client;
+    if (c == null || title.trim().isEmpty) return;
+    final updated = await c.renameSession(engineId, sessionId, title.trim());
+    _upsertSession(updated);
+    notifyListeners();
+  }
+
+  Future<void> deleteSession(String engineId, String sessionId) async {
+    final c = _client;
+    if (c == null) return;
+    await c.deleteSession(engineId, sessionId);
+    sessions = sessions.where((s) => !(s.engine == engineId && s.id == sessionId)).toList();
+    if (activeEngineId == engineId && activeSessionId == sessionId) {
+      activeSessionId = null;
+      messages = [];
+      planItems = const [];
+      pendingApprovals = [];
+      latestDiff = null;
+      sessionUsage = null;
+    }
+    notifyListeners();
+  }
+
+  Future<void> forkActiveSession() async {
+    final c = _client;
+    if (c == null || activeSessionId == null) return;
+    try {
+      final forked = await c.forkSession(activeEngineId, activeSessionId!);
+      _upsertSession(forked);
+      await openSession(forked.engine, forked.id);
+    } catch (e) {
+      bannerError = 'Fork failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> compactActiveSession() async {
+    final c = _client;
+    if (c == null || activeSessionId == null) return;
+    try {
+      await c.compactSession(activeEngineId, activeSessionId!);
+    } catch (e) {
+      bannerError = 'Compact failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setActiveModel(String model) async {
+    final c = _client;
+    if (c == null) return;
+    if (activeSessionId == null) {
+      await createNewSession(engineId: activeEngineId);
+    }
+    if (activeSessionId == null) return;
+    try {
+      final updated = await c.setSessionModel(activeEngineId, activeSessionId!, model);
+      _upsertSession(updated);
+      notifyListeners();
+    } catch (e) {
+      bannerError = 'Model switch failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> setActiveMode(String mode) async {
+    final c = _client;
+    if (c == null) return;
+    if (activeSessionId == null) {
+      await restartEngine(activeEngineId, mode: mode);
+      return;
+    }
+    try {
+      final updated = await c.setSessionMode(activeEngineId, activeSessionId!, mode);
+      _upsertSession(updated);
+      notifyListeners();
+    } catch (e) {
+      bannerError = 'Mode switch failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> sendPrompt(String text) async {
+    final c = _client;
+    final trimmed = text.trim();
+    if (c == null || (trimmed.isEmpty && draftAttachments.isEmpty)) return;
+
+    bannerError = null;
+    if (activeSessionId == null) {
+      await createNewSession(engineId: activeEngineId);
+      if (activeSessionId == null) return;
+    }
+    final sid = activeSessionId!;
+    final attIds = draftAttachments.map((a) => a.id).toList();
+    draftAttachments = [];
+    notifyListeners();
+
+    try {
+      await c.prompt(activeEngineId, sid, trimmed, attachmentIds: attIds);
+      _syncKeepAlive(forceActive: true);
+    } catch (e) {
+      bannerError = 'Send failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> cancelActiveTurn() async {
+    final c = _client;
+    if (c == null || activeSessionId == null) return;
+    try {
+      await c.cancel(activeEngineId, activeSessionId!);
+    } catch (e) {
+      bannerError = 'Cancel failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> answerApproval(ApprovalRequest req, String decision) async {
+    final c = _client;
+    if (c == null) return;
+    try {
+      await c.approve(req.engine, req.sessionId, req.approvalId, decision);
+      pendingApprovals.removeWhere((a) => a.approvalId == req.approvalId);
+      _syncKeepAlive();
+      notifyListeners();
+    } catch (e) {
+      bannerError = 'Approval response failed: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> disconnectAndReset() async {
+    await platform.clearCredentials();
+    await platform.stopKeepAlive();
+    _keepAliveActive = false;
+    await _streamSub?.cancel();
+    await _wsSub?.cancel();
+    await _client?.dispose();
+    _client = null;
+    wsConnected = false;
+    bootPhase = BootPhase.keeperMissing;
+    bootDetail = 'Session disconnected. Tap Reconnect or Wake Termux.';
+    notifyListeners();
+  }
+
+  void _upsertEngine(EngineInfo info) {
+    final idx = engines.indexWhere((e) => e.id == info.id);
+    if (idx >= 0) {
+      engines = [...engines]..[idx] = info;
+    } else {
+      engines = [...engines, info]..sort((a, b) => a.priority.compareTo(b.priority));
+    }
+  }
+
+  void _upsertSession(SessionSummary summary) {
+    final idx = sessions.indexWhere((s) => s.key == summary.key);
+    if (idx >= 0) {
+      sessions = [...sessions]..[idx] = summary;
+    } else {
+      sessions = [summary, ...sessions];
+    }
+  }
+
+  void _onBrokerMessage(Map<String, Object?> msg) {
+    final type = msg['type'];
+    if (type == 'ready') {
+      final rawEngines = msg['engines'];
+      if (rawEngines is List) {
+        engines = [
+          for (final e in rawEngines)
+            if (e is Map) EngineInfo.fromJson(e.cast<String, Object?>()),
+        ];
+        notifyListeners();
+      }
+      return;
+    }
+    if (type == 'engine.status' && msg['engine'] is Map) {
+      _upsertEngine(EngineInfo.fromJson((msg['engine'] as Map).cast<String, Object?>()));
+      notifyListeners();
+      return;
+    }
+    if (type == 'event' && msg['event'] is Map) {
+      _applyEvent((msg['event'] as Map).cast<String, Object?>());
+    }
+  }
+
+  void _applyEvent(Map<String, Object?> ev) {
+    final eng = ev['engine'] as String?;
+    final sid = ev['sessionId'] as String?;
+    final type = ev['type'] as String?;
+    final data = (ev['data'] is Map) ? (ev['data'] as Map).cast<String, Object?>() : const <String, Object?>{};
+    if (eng != activeEngineId || sid != activeSessionId || type == null) return;
+
+    ChatMessage ensureAssistant() {
+      if (messages.isNotEmpty && !messages.last.isUser && messages.last.isStreaming) {
+        return messages.last;
+      }
+      final m = ChatMessage(
+        id: 'a_${DateTime.now().millisecondsSinceEpoch}',
+        role: 'assistant',
+        turnId: data['turnId'] as String?,
+        status: 'streaming',
+        createdAt: DateTime.now().millisecondsSinceEpoch,
+      );
+      messages.add(m);
+      return m;
+    }
+
+    switch (type) {
+      case 'message.user':
+        if (data['message'] is Map) {
+          final incoming = ChatMessage.fromJson((data['message'] as Map).cast<String, Object?>());
+          if (!messages.any((m) => m.id == incoming.id)) messages.add(incoming);
+        }
+        break;
+      case 'turn.start':
+        ensureAssistant();
+        break;
+      case 'text.delta':
+        final delta = data['text'] as String? ?? '';
+        if (delta.isNotEmpty) ensureAssistant().text += delta;
+        break;
+      case 'thinking.delta':
+        final delta = data['text'] as String? ?? '';
+        if (delta.isNotEmpty) ensureAssistant().thinking += delta;
+        break;
+      case 'tool.call':
+        final m = ensureAssistant();
+        final item = ToolCallItem.fromJson(data);
+        final idx = m.tools.indexWhere((t) => t.callId == item.callId);
+        if (idx >= 0) {
+          m.tools[idx] = item;
+        } else {
+          m.tools.add(item);
+        }
+        break;
+      case 'tool.update':
+        final m = ensureAssistant();
+        final cid = '${data['callId'] ?? ''}';
+        var idx = m.tools.indexWhere((t) => t.callId == cid);
+        if (idx < 0) {
+          m.tools.add(ToolCallItem(callId: cid, name: '${data['name'] ?? 'tool'}', title: '${data['title'] ?? 'Tool'}'));
+          idx = m.tools.length - 1;
+        }
+        final t = m.tools[idx];
+        if (data['title'] is String) t.title = data['title'] as String;
+        if (data['outputDelta'] is String) t.output += data['outputDelta'] as String;
+        if (data['output'] is String) t.output = data['output'] as String;
+        if (data['diff'] is String) t.diff = data['diff'] as String;
+        if (data['status'] is String) t.status = data['status'] as String;
+        break;
+      case 'approval.request':
+        final req = ApprovalRequest.fromJson({...data, 'engine': eng, 'sessionId': sid});
+        pendingApprovals.removeWhere((a) => a.approvalId == req.approvalId);
+        pendingApprovals.add(req);
+        break;
+      case 'approval.resolved':
+        pendingApprovals.removeWhere((a) => a.approvalId == data['approvalId']);
+        break;
+      case 'commands.update':
+        if (data['commands'] is List) {
+          slashCommands = [
+            for (final c in data['commands'] as List)
+              if (c is Map) SlashCommand.fromJson(c.cast<String, Object?>()),
+          ];
+        }
+        break;
+      case 'plan.update':
+        if (data['items'] is List) {
+          planItems = [
+            for (final p in data['items'] as List)
+              if (p is Map) PlanItem.fromJson(p.cast<String, Object?>()),
+          ];
+        }
+        break;
+      case 'usage.update':
+        sessionUsage = UsageStats.fromJson(data);
+        break;
+      case 'diff.update':
+        latestDiff = data['diff'] as String?;
+        break;
+      case 'turn.end':
+        if (messages.isNotEmpty && !messages.last.isUser && messages.last.isStreaming) {
+          messages.last.status = '${data['status'] ?? 'done'}';
+          messages.last.error = data['error'] as String?;
+          messages.last.completedAt = DateTime.now().millisecondsSinceEpoch;
+        }
+        if (data['usage'] is Map) {
+          sessionUsage = UsageStats.fromJson((data['usage'] as Map).cast<String, Object?>());
+        }
+        break;
+    }
+    _syncKeepAlive();
+    notifyListeners();
+  }
+
+  void _syncKeepAlive({bool forceActive = false}) {
+    final shouldKeep = keepAliveDuringTurn && (forceActive || isStreaming || pendingApprovals.isNotEmpty);
+    if (shouldKeep && !_keepAliveActive) {
+      _keepAliveActive = true;
+      final engName = activeEngine?.name ?? activeEngineId;
+      platform.startKeepAlive(
+        title: '$engName active',
+        text: pendingApprovals.isNotEmpty ? 'Waiting for your approval' : 'Streaming response in Termux',
+      );
+    } else if (!shouldKeep && _keepAliveActive) {
+      _keepAliveActive = false;
+      platform.stopKeepAlive();
+    }
+  }
+
+  @override
+  void dispose() {
+    _streamSub?.cancel();
+    _wsSub?.cancel();
+    _client?.dispose();
+    super.dispose();
+  }
+}

@@ -1,0 +1,84 @@
+#!/usr/bin/env node
+// Mock Codex app-server (`codex app-server`) for automated E2E tests.
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+
+let pendingApproval = null;
+
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+
+  if (msg.id && !msg.method && pendingApproval && msg.id === pendingApproval.rpcId) {
+    const p = pendingApproval;
+    pendingApproval = null;
+    const ok = msg.result?.decision === 'accept' || msg.result?.decision === 'acceptForSession';
+    send({
+      method: 'item/commandExecution/outputDelta',
+      params: { threadId: p.threadId, turnId: p.turnId, itemId: 'cmd_1', delta: ok ? 'codex-out\n' : 'declined\n' },
+    });
+    send({
+      method: 'item/completed',
+      params: {
+        threadId: p.threadId,
+        turnId: p.turnId,
+        item: { id: 'cmd_1', type: 'commandExecution', status: ok ? 'completed' : 'failed', aggregatedOutput: ok ? 'codex-out\n' : 'declined\n' },
+      },
+    });
+    send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: p.threadId, turnId: p.turnId, delta: ok ? 'Codex finished.' : 'Codex skipped.' },
+    });
+    send({
+      method: 'turn/completed',
+      params: { threadId: p.threadId, turn: { id: p.turnId, status: 'completed' } },
+    });
+    return;
+  }
+
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { userAgent: 'codex-mock/0.1' } });
+  } else if (msg.method === 'model/list') {
+    send({ id: msg.id, result: { data: [{ id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex' }] } });
+  } else if (msg.method === 'thread/start') {
+    send({ id: msg.id, result: { thread: { id: 'cx_thread_1' }, model: 'gpt-5.3-codex' } });
+  } else if (msg.method === 'thread/list') {
+    send({ id: msg.id, result: { data: [{ id: 'cx_thread_1', name: 'Mock Thread', cwd: '/tmp', updatedAt: Math.floor(Date.now() / 1000) }] } });
+  } else if (msg.method === 'turn/start') {
+    const threadId = msg.params.threadId;
+    const text = msg.params.input?.[0]?.text || '';
+    const turnId = 'cx_turn_1';
+    send({ id: msg.id, result: { turn: { id: turnId } } });
+    send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+    send({ method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId, delta: 'Analyzing repo...' } });
+    if (text.includes('RUN_CMD')) {
+      send({
+        method: 'item/started',
+        params: { threadId, turnId, item: { id: 'cmd_1', type: 'commandExecution', command: 'ls -la' } },
+      });
+      pendingApproval = { rpcId: 8001, threadId, turnId };
+      send({
+        id: 8001,
+        method: 'item/commandExecution/requestApproval',
+        params: { threadId, turnId, itemId: 'cmd_1', command: 'ls -la' },
+      });
+    } else {
+      send({ method: 'item/agentMessage/delta', params: { threadId, turnId, delta: `Codex reply: ${text}` } });
+      send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+    }
+  } else if (msg.method === 'turn/interrupt') {
+    send({ id: msg.id, result: { ok: true } });
+    send({ method: 'turn/completed', params: { threadId: msg.params.threadId, turn: { id: msg.params.turnId, status: 'interrupted' } } });
+  } else if (
+    msg.method === 'thread/settings/update' ||
+    msg.method === 'thread/name/set' ||
+    msg.method === 'thread/archive' ||
+    msg.method === 'thread/compact/start'
+  ) {
+    send({ id: msg.id, result: { ok: true } });
+  } else if (msg.method === 'thread/fork') {
+    send({ id: msg.id, result: { thread: { id: 'cx_thread_fork_1' } } });
+  }
+});
