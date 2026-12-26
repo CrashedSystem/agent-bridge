@@ -98,7 +98,7 @@ class AgentForegroundService : Service() {
         return builder
             .setContentTitle(title)
             .setContentText(text)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_agent)
             .setOngoing(true)
             .setContentIntent(pi)
             .build()

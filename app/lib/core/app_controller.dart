@@ -48,12 +48,20 @@ class AppController extends ChangeNotifier {
   String? bannerError;
   bool engineActionBusy = false;
   bool uploadingAttachment = false;
+  bool loadingSession = false;
+  bool isInForeground = true;
 
   // Appearance & behavior preferences
   ThemeMode themeMode = ThemeMode.system;
   AccentPreset accent = AccentPreset.mistBlue;
   bool glassBlur = true;
   bool keepAliveDuringTurn = true;
+  bool notifyOnTurnComplete = true;
+  bool notifyOnApproval = true;
+  bool notificationPermissionGranted = true;
+  bool _askedNotifPermOnce = false;
+  int _notifSeq = 1;
+  final Map<String, String> _lastSnippetByKey = {};
 
   BrokerCredentials? get credentials => _client?.credentials;
   BrokerClient? get client => _client;
@@ -77,8 +85,15 @@ class AppController extends ChangeNotifier {
 
   Future<void> init() async {
     await _loadPrefs();
+    platform.setNotificationTapHandler(_onNotificationTap);
     termuxInstalled = await platform.isTermuxInstalled();
+    notificationPermissionGranted = await platform.hasNotificationPermission();
+    notifyListeners();
     await boot();
+    final pendingTap = await platform.consumePendingNotificationTap();
+    if (pendingTap != null && bootPhase == BootPhase.ready) {
+      await _onNotificationTap(pendingTap);
+    }
   }
 
   Future<void> _loadPrefs() async {
@@ -96,6 +111,9 @@ class AppController extends ChangeNotifier {
     );
     if (p['glassBlur'] is bool) glassBlur = p['glassBlur'] as bool;
     if (p['keepAliveDuringTurn'] is bool) keepAliveDuringTurn = p['keepAliveDuringTurn'] as bool;
+    if (p['notifyOnTurnComplete'] is bool) notifyOnTurnComplete = p['notifyOnTurnComplete'] as bool;
+    if (p['notifyOnApproval'] is bool) notifyOnApproval = p['notifyOnApproval'] as bool;
+    if (p['askedNotifPermOnce'] is bool) _askedNotifPermOnce = p['askedNotifPermOnce'] as bool;
     if (p['defaultCwd'] is String && (p['defaultCwd'] as String).isNotEmpty) {
       defaultCwd = p['defaultCwd'] as String;
     }
@@ -108,6 +126,9 @@ class AppController extends ChangeNotifier {
       'accent': accent.name,
       'glassBlur': glassBlur,
       'keepAliveDuringTurn': keepAliveDuringTurn,
+      'notifyOnTurnComplete': notifyOnTurnComplete,
+      'notifyOnApproval': notifyOnApproval,
+      'askedNotifPermOnce': _askedNotifPermOnce,
       'defaultCwd': defaultCwd,
     });
   }
@@ -137,6 +158,42 @@ class AppController extends ChangeNotifier {
     _savePrefs();
   }
 
+  void setNotifyOnTurnComplete(bool value) {
+    notifyOnTurnComplete = value;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  void setNotifyOnApproval(bool value) {
+    notifyOnApproval = value;
+    notifyListeners();
+    _savePrefs();
+  }
+
+  Future<bool> requestNotificationPermission() async {
+    _askedNotifPermOnce = true;
+    final granted = await platform.requestNotificationPermission();
+    notificationPermissionGranted = granted;
+    notifyListeners();
+    await _savePrefs();
+    return granted;
+  }
+
+  Future<void> sendTestNotification() async {
+    if (!notificationPermissionGranted) {
+      final ok = await requestNotificationPermission();
+      if (!ok) return;
+    }
+    await platform.showNotification(
+      id: ++_notifSeq,
+      channel: PlatformBridge.channelTurns,
+      title: 'Agent Bridge 알림 테스트',
+      body: '에이전트 응답 완료 및 도구 승인 요청 시 이처럼 알림이 표시됩니다.',
+      engine: activeEngineId,
+      sessionId: activeSessionId,
+    );
+  }
+
   void setDefaultCwd(String cwd) {
     if (cwd.trim().isEmpty) return;
     defaultCwd = cwd.trim();
@@ -148,7 +205,27 @@ class AppController extends ChangeNotifier {
     _leftApp = true;
   }
 
+  Future<void> _onNotificationTap(NotificationTarget target) async {
+    if (bootPhase != BootPhase.ready || _client == null) return;
+    await openSession(target.engine, target.sessionId);
+  }
+
+  void onAppLifecycleChanged(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      isInForeground = true;
+      onAppResumed();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.inactive) {
+      isInForeground = false;
+    }
+  }
+
   Future<void> onAppResumed() async {
+    isInForeground = true;
+    notificationPermissionGranted = await platform.hasNotificationPermission();
+    await platform.cancelAlertNotifications();
+
     if (_leftApp) {
       _leftApp = false;
       if (!_booting && _waitingRetry && bootPhase != BootPhase.ready) {
@@ -157,9 +234,15 @@ class AppController extends ChangeNotifier {
         return;
       }
     }
-    if (bootPhase == BootPhase.ready && _client != null && !wsConnected) {
-      _client!.connectStream();
+    if (bootPhase == BootPhase.ready && _client != null) {
+      if (!wsConnected) {
+        _client!.connectStream();
+      }
       await refreshAll();
+      final pendingTap = await platform.consumePendingNotificationTap();
+      if (pendingTap != null) {
+        await _onNotificationTap(pendingTap);
+      }
     }
   }
 
@@ -277,6 +360,9 @@ class AppController extends ChangeNotifier {
       bannerError = null;
       notifyListeners();
       await refreshAll();
+      if (!_askedNotifPermOnce && !notificationPermissionGranted && platform.isAndroid) {
+        unawaited(requestNotificationPermission());
+      }
       return true;
     } catch (_) {
       await candidate.dispose();
@@ -323,6 +409,15 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> refreshSessions() async {
+    final c = _client;
+    if (c == null) return;
+    try {
+      sessions = await c.listSessions();
+      notifyListeners();
+    } catch (_) {}
+  }
+
   Future<void> selectEngine(String engineId) async {
     if (activeEngineId == engineId) return;
     activeEngineId = engineId;
@@ -337,8 +432,9 @@ class AppController extends ChangeNotifier {
       pendingApprovals = [];
       latestDiff = null;
       sessionUsage = null;
+      notifyListeners();
+      unawaited(refreshSessions());
     }
-    notifyListeners();
   }
 
   Future<void> startEngine(String engineId, {String? mode}) async {
@@ -349,6 +445,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     try {
       _upsertEngine(await c.startEngine(engineId, cwd: defaultCwd, mode: mode));
+      sessions = await c.listSessions();
     } catch (e) {
       bannerError = '$engineId start failed: $e';
     } finally {
@@ -379,6 +476,7 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     try {
       _upsertEngine(await c.restartEngine(engineId, cwd: defaultCwd, mode: mode));
+      sessions = await c.listSessions();
     } catch (e) {
       bannerError = '$engineId restart failed: $e';
     } finally {
@@ -501,6 +599,8 @@ class AppController extends ChangeNotifier {
     if (c == null) return;
     activeEngineId = engineId;
     activeSessionId = sessionId;
+    loadingSession = true;
+    notifyListeners();
     try {
       final snap = await c.getSessionMessages(engineId, sessionId);
       messages = List<ChatMessage>.from(snap.messages);
@@ -514,8 +614,10 @@ class AppController extends ChangeNotifier {
       _syncKeepAlive();
     } catch (e) {
       bannerError = 'Failed to load session: $e';
+    } finally {
+      loadingSession = false;
+      notifyListeners();
     }
-    notifyListeners();
   }
 
   Future<void> renameSession(String engineId, String sessionId, String title) async {
@@ -709,7 +811,95 @@ class AppController extends ChangeNotifier {
     final sid = ev['sessionId'] as String?;
     final type = ev['type'] as String?;
     final data = (ev['data'] is Map) ? (ev['data'] as Map).cast<String, Object?>() : const <String, Object?>{};
-    if (eng != activeEngineId || sid != activeSessionId || type == null) return;
+    if (eng == null || sid == null || type == null) return;
+
+    final key = '$eng:$sid';
+    final isViewingThisSession = isInForeground && eng == activeEngineId && sid == activeSessionId;
+
+    if (type == 'text.delta') {
+      final delta = data['text'] as String? ?? '';
+      if (delta.isNotEmpty) {
+        final prev = _lastSnippetByKey[key] ?? '';
+        final next = (prev + delta);
+        _lastSnippetByKey[key] = next.length > 220 ? next.substring(next.length - 220) : next;
+      }
+    } else if (type == 'turn.start') {
+      _lastSnippetByKey[key] = '';
+    } else if (type == 'session.title' && data['title'] is String) {
+      final idx = sessions.indexWhere((s) => s.key == key);
+      if (idx >= 0) {
+        final old = sessions[idx];
+        sessions = [...sessions]
+          ..[idx] = SessionSummary(
+            key: old.key,
+            engine: old.engine,
+            id: old.id,
+            title: data['title'] as String,
+            cwd: old.cwd,
+            model: old.model,
+            mode: old.mode,
+            busy: old.busy,
+            updatedAt: DateTime.now().millisecondsSinceEpoch,
+            lastSeq: old.lastSeq,
+            pendingApprovalCount: old.pendingApprovalCount,
+          );
+      }
+    }
+
+    // Background / inactive-session notifications
+    if (!isViewingThisSession) {
+      final engLabel = engines.where((e) => e.id == eng).firstOrNull?.name ?? eng;
+      if (type == 'approval.request' && notifyOnApproval) {
+        final title = '${data['title'] ?? '도구 승인 필요'}';
+        final cmd = '${data['command'] ?? ''}'.trim();
+        unawaited(
+          platform.showNotification(
+            id: ++_notifSeq,
+            channel: PlatformBridge.channelApprovals,
+            title: '$engLabel · 승인 필요',
+            body: cmd.isNotEmpty ? '$title: $cmd' : title,
+            engine: eng,
+            sessionId: sid,
+          ),
+        );
+      } else if (type == 'turn.end' && notifyOnTurnComplete) {
+        final status = '${data['status'] ?? 'done'}';
+        final err = (data['error'] as String?)?.trim() ?? '';
+        final sessTitle = sessions.where((s) => s.key == key).firstOrNull?.title;
+        if (status == 'error') {
+          unawaited(
+            platform.showNotification(
+              id: ++_notifSeq,
+              channel: PlatformBridge.channelTurns,
+              title: '$engLabel 오류',
+              body: err.isNotEmpty ? err : '응답 생성 중 오류가 발생했습니다.',
+              engine: eng,
+              sessionId: sid,
+            ),
+          );
+        } else if (status == 'done') {
+          final snippet = (_lastSnippetByKey[key] ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+          final body = snippet.isNotEmpty
+              ? snippet
+              : (sessTitle != null && sessTitle.isNotEmpty ? '$sessTitle 응답이 완료되었습니다.' : '에이전트 응답이 완료되었습니다.');
+          unawaited(
+            platform.showNotification(
+              id: ++_notifSeq,
+              channel: PlatformBridge.channelTurns,
+              title: '$engLabel 응답 완료',
+              body: body,
+              engine: eng,
+              sessionId: sid,
+            ),
+          );
+        }
+      }
+    }
+
+    if (eng != activeEngineId || sid != activeSessionId) {
+      notifyListeners();
+      return;
+    }
 
     ChatMessage ensureAssistant() {
       if (messages.isNotEmpty && !messages.last.isUser && messages.last.isStreaming) {

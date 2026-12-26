@@ -3,6 +3,9 @@
 // image attachments, thread rename/archive/fork/compact, and bidirectional approvals.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { StdioJsonRpc } from '../jsonrpc.mjs';
 
 const CODEX_MODES = {
@@ -10,6 +13,17 @@ const CODEX_MODES = {
   auto: { approvalPolicy: 'on-request', sandbox: 'workspace-write' },
   'full-access': { approvalPolicy: 'never', sandbox: 'danger-full-access' },
 };
+
+function parseTimestamp(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const p = Date.parse(v);
+    if (!Number.isNaN(p)) return p;
+  }
+  return Date.now();
+}
 
 export class CodexAdapter {
   constructor({ store, log }) {
@@ -29,6 +43,8 @@ export class CodexAdapter {
     this.mode = 'auto';
     this._activeTurns = new Map();
     this._approvals = new Map();
+    this._resumedThreads = new Set();
+    this._lastDiskScanAt = 0;
   }
 
   info() {
@@ -192,6 +208,7 @@ export class CodexAdapter {
     });
 
     const threadId = res?.thread?.id || res?.threadId || res?.id || `cx_${crypto.randomUUID()}`;
+    this._resumedThreads.add(threadId);
     const rec = this.store.upsertSession(this.id, threadId, {
       cwd: targetCwd,
       model: model || res?.model || this.models[0]?.id || null,
@@ -207,19 +224,208 @@ export class CodexAdapter {
   async listSessions() {
     if (this.status === 'running' && this.rpc) {
       try {
-        const res = await this.rpc.request('thread/list', { limit: 30 }, { timeoutMs: 4000 });
-        const threads = res?.data || res?.threads || [];
+        let res;
+        try {
+          res = await this.rpc.request('thread/list', { limit: 50, archived: false }, { timeoutMs: 4000 });
+        } catch {
+          res = await this.rpc.request('thread/list', { limit: 50 }, { timeoutMs: 4000 });
+        }
+        const threads = res?.data || res?.threads || res?.items || [];
         for (const t of threads) {
           if (!t?.id) continue;
           this.store.upsertSession(this.id, t.id, {
-            title: t.name || t.preview || 'Codex Thread',
+            title: t.name || t.title || t.preview || 'Codex Thread',
             cwd: t.cwd || this.defaultCwd,
-            updatedAt: t.updatedAt ? Number(t.updatedAt) * 1000 : Date.now(),
+            model: t.model || undefined,
+            updatedAt: parseTimestamp(t.updatedAt || t.createdAt),
           });
         }
       } catch {}
     }
+
+    if (!process.env.AGENT_BRIDGE_CODEX_CMD && Date.now() - this._lastDiskScanAt > 4000) {
+      this._lastDiskScanAt = Date.now();
+      this._scanCodexDiskSessions();
+    }
+
     return this.store.list(this.id);
+  }
+
+  _scanCodexDiskSessions() {
+    const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const root = path.join(codexHome, 'sessions');
+    if (!fs.existsSync(root)) return;
+    const files = [];
+    const walk = (dir, depth = 0) => {
+      if (depth > 4) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full, depth + 1);
+        else if (e.isFile() && e.name.endsWith('.jsonl')) {
+          try {
+            files.push({ full, mtime: fs.statSync(full).mtimeMs });
+          } catch {}
+        }
+      }
+    };
+    walk(root);
+    files.sort((a, b) => b.mtime - a.mtime);
+
+    for (const f of files.slice(0, 40)) {
+      try {
+        const fd = fs.openSync(f.full, 'r');
+        const buf = Buffer.alloc(16384);
+        const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+        fs.closeSync(fd);
+        const lines = buf.subarray(0, bytes).toString('utf8').split(/\r?\n/);
+        let id = null;
+        let cwd = this.defaultCwd;
+        let title = null;
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            const obj = JSON.parse(line);
+            if (obj.type === 'session_meta' && obj.payload?.id) {
+              id = obj.payload.id;
+              if (obj.payload.cwd) cwd = obj.payload.cwd;
+            } else if (!id && obj.id) {
+              id = obj.id;
+            }
+            if (!title && obj.type === 'event_msg' && obj.payload?.type === 'user_message' && obj.payload?.message) {
+              title = String(obj.payload.message).trim().split('\n')[0].slice(0, 48);
+            } else if (!title && obj.type === 'response_item' && obj.payload?.role === 'user') {
+              const c = obj.payload.content;
+              const txt = Array.isArray(c) ? c.map((x) => x.text || '').join(' ').trim() : '';
+              if (txt && !txt.startsWith('<environment_context>')) {
+                title = txt.split('\n')[0].slice(0, 48);
+              }
+            }
+          } catch {}
+        }
+        if (id) {
+          this.store.upsertSession(this.id, id, {
+            title: title || 'Codex Thread',
+            cwd,
+            updatedAt: f.mtime,
+          });
+        }
+      } catch {}
+    }
+  }
+
+  _parseCodexTurns(turns) {
+    if (!Array.isArray(turns)) return [];
+    const msgs = [];
+    for (const turn of turns) {
+      const items = Array.isArray(turn?.items) ? turn.items : [];
+      let assistant = null;
+      const ensureAsst = () => {
+        if (!assistant) {
+          assistant = {
+            id: `cx_a_${turn.id || msgs.length}`,
+            role: 'assistant',
+            text: '',
+            thinking: '',
+            tools: [],
+            attachments: [],
+            status: 'done',
+            createdAt: Date.now(),
+          };
+          msgs.push(assistant);
+        }
+        return assistant;
+      };
+      for (const item of items) {
+        if (!item) continue;
+        if (item.type === 'userMessage') {
+          assistant = null;
+          const parts = Array.isArray(item.content) ? item.content : [];
+          const text = parts
+            .map((p) => (typeof p === 'string' ? p : p.text || ''))
+            .filter(Boolean)
+            .join('\n');
+          if (text) {
+            msgs.push({
+              id: item.id || `cx_u_${msgs.length}`,
+              role: 'user',
+              text,
+              thinking: '',
+              tools: [],
+              attachments: [],
+              status: 'done',
+              createdAt: Date.now(),
+            });
+          }
+        } else if (item.type === 'agentMessage') {
+          const a = ensureAsst();
+          const t = item.text || (Array.isArray(item.content) ? item.content.map((c) => c.text || '').join('') : '');
+          if (t) a.text += (a.text ? '\n' : '') + t;
+        } else if (item.type === 'reasoning') {
+          const a = ensureAsst();
+          const s = Array.isArray(item.summary)
+            ? item.summary.join('\n')
+            : typeof item.text === 'string'
+              ? item.text
+              : '';
+          if (s) a.thinking += (a.thinking ? '\n' : '') + s;
+        } else if (item.type === 'commandExecution' || item.type === 'fileChange' || item.type === 'mcpToolCall') {
+          const a = ensureAsst();
+          a.tools.push({
+            callId: item.id || `cx_tc_${a.tools.length}`,
+            name: item.type,
+            title:
+              item.type === 'commandExecution'
+                ? item.command || 'Shell command'
+                : item.type === 'fileChange'
+                  ? 'File edit'
+                  : item.tool || 'MCP Tool',
+            input: item.command || (item.arguments ? JSON.stringify(item.arguments, null, 2) : ''),
+            output: item.aggregatedOutput || item.output || '',
+            diff: item.diff || null,
+            status: item.status === 'failed' ? 'error' : 'completed',
+          });
+        }
+      }
+    }
+    return msgs;
+  }
+
+  async loadSession(sessionId) {
+    const existing = this.store.get(this.id, sessionId);
+    if (this._resumedThreads.has(sessionId) && existing && existing.messages.length > 0) {
+      return;
+    }
+    await this.ensureRunning();
+    let thread = null;
+    try {
+      const res = await this.rpc.request('thread/resume', { threadId: sessionId }, { timeoutMs: 15_000 });
+      this._resumedThreads.add(sessionId);
+      thread = res?.thread || res;
+    } catch {}
+    if (!thread?.turns || thread.turns.length === 0) {
+      try {
+        const r = await this.rpc.request(
+          'thread/read',
+          { threadId: sessionId, includeTurns: true },
+          { timeoutMs: 10_000 },
+        );
+        thread = r?.thread || r || thread;
+      } catch {}
+    }
+    if (thread) {
+      const msgs = this._parseCodexTurns(thread.turns);
+      this.store.hydrateMessages(this.id, sessionId, msgs, {
+        title: thread.name || thread.title || thread.preview || undefined,
+        cwd: thread.cwd || undefined,
+        model: thread.model || undefined,
+      });
+    }
   }
 
   async setModel(sessionId, model) {
@@ -259,6 +465,7 @@ export class CodexAdapter {
   }
 
   async deleteSession(sessionId) {
+    this._resumedThreads.delete(sessionId);
     if (this.status === 'running' && this.rpc) {
       try {
         await this.rpc.request('thread/archive', { threadId: sessionId });
@@ -274,6 +481,7 @@ export class CodexAdapter {
     try {
       const res = await this.rpc.request('thread/fork', { threadId: sessionId });
       const newId = res?.thread?.id || res?.threadId || `cx_${crypto.randomUUID()}`;
+      this._resumedThreads.add(newId);
       const rec = this.store.upsertSession(this.id, newId, {
         title: `${orig?.title || 'Codex Thread'} (fork)`,
         cwd: orig?.cwd || this.defaultCwd,
@@ -298,6 +506,9 @@ export class CodexAdapter {
 
   async prompt(sessionId, { text, requestId, resolvedAttachments = [] } = {}) {
     await this.ensureRunning();
+    if (!this._resumedThreads.has(sessionId)) {
+      await this.loadSession(sessionId).catch(() => {});
+    }
     this.store.appendUserMessage(this.id, sessionId, { requestId, text, attachments: resolvedAttachments });
 
     const input = [];

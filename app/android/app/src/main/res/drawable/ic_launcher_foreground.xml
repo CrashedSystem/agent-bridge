@@ -1,0 +1,20 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner glass ring -->
+    <path
+        android:fillColor="#22FFFFFF"
+        android:strokeColor="#48FFFFFF"
+        android:strokeWidth="1.2"
+        android:pathData="M54,26C69.46,26 82,38.54 82,54C82,69.46 69.46,82 54,82C38.54,82 26,69.46 26,54C26,38.54 38.54,26 54,26Z" />
+    <!-- Crisp four-point Mist spark emblem -->
+    <path
+        android:fillColor="#FFF4F7FF"
+        android:pathData="M54,32C55.9,43.8 64.2,52.1 76,54C64.2,55.9 55.9,64.2 54,76C52.1,64.2 43.8,55.9 32,54C43.8,52.1 52.1,43.8 54,32Z" />
+    <!-- Secondary small accent spark -->
+    <path
+        android:fillColor="#CCBFD4FF"
+        android:pathData="M71,33C71.6,36.2 73.8,38.4 77,39C73.8,39.6 71.6,41.8 71,45C70.4,41.8 68.2,39.6 65,39C68.2,38.4 70.4,36.2 71,33Z" />
+</vector>

@@ -1,8 +1,10 @@
 package io.github.crashedsystem.agent_bridge
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -19,14 +21,23 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL = "io.github.crashedsystem.agent_bridge/platform"
         private const val UI_PREFS = "agent_bridge_ui_prefs"
         private const val REQ_PICK_FILE = 4102
+        private const val REQ_NOTIF_PERM = 4103
         private const val MAX_PICK_BYTES = 12 * 1024 * 1024
     }
 
+    private var methodChannel: MethodChannel? = null
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingNotifPermResult: MethodChannel.Result? = null
+    private var pendingNotifTap: Map<String, String>? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+        AgentNotifications.ensureChannels(this)
+        captureNotifIntent(intent)
+
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
+        methodChannel = ch
+        ch.setMethodCallHandler { call, result ->
             when (call.method) {
                 "hasAllFilesAccess" -> {
                     val ok = if (Build.VERSION.SDK_INT < 30) true else Environment.isExternalStorageManager()
@@ -53,6 +64,40 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                }
+                "hasNotificationPermission" -> {
+                    result.success(AgentNotifications.hasPermission(this))
+                }
+                "requestNotificationPermission" -> {
+                    if (Build.VERSION.SDK_INT < 33 || AgentNotifications.hasPermission(this)) {
+                        result.success(true)
+                    } else {
+                        pendingNotifPermResult?.success(false)
+                        pendingNotifPermResult = result
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF_PERM)
+                    }
+                }
+                "openNotificationSettings" -> {
+                    result.success(AgentNotifications.openSettings(this))
+                }
+                "showNotification" -> {
+                    val id = call.argument<Int>("id") ?: 1
+                    val channelId = call.argument<String>("channel") ?: AgentNotifications.CHANNEL_TURNS
+                    val title = call.argument<String>("title") ?: "Agent Bridge"
+                    val body = call.argument<String>("body") ?: ""
+                    val engine = call.argument<String>("engine")
+                    val sessionId = call.argument<String>("sessionId")
+                    val ok = AgentNotifications.show(this, id, channelId, title, body, engine, sessionId)
+                    result.success(ok)
+                }
+                "cancelAlertNotifications" -> {
+                    AgentNotifications.cancelAlerts(this)
+                    result.success(true)
+                }
+                "consumePendingNotificationTap" -> {
+                    val tap = pendingNotifTap
+                    pendingNotifTap = null
+                    result.success(tap)
                 }
                 "isTermuxInstalled" -> {
                     val installed = try {
@@ -122,6 +167,44 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (captureNotifIntent(intent)) {
+            val tap = pendingNotifTap
+            pendingNotifTap = null
+            if (tap != null) {
+                methodChannel?.invokeMethod("onNotificationTap", tap)
+            }
+        }
+    }
+
+    private fun captureNotifIntent(intent: Intent?): Boolean {
+        val engine = intent?.getStringExtra(AgentNotifications.EXTRA_NOTIF_ENGINE)
+        val sessionId = intent?.getStringExtra(AgentNotifications.EXTRA_NOTIF_SESSION_ID)
+        if (!engine.isNullOrEmpty() && !sessionId.isNullOrEmpty()) {
+            pendingNotifTap = mapOf("engine" to engine, "sessionId" to sessionId)
+            intent.removeExtra(AgentNotifications.EXTRA_NOTIF_ENGINE)
+            intent.removeExtra(AgentNotifications.EXTRA_NOTIF_SESSION_ID)
+            return true
+        }
+        return false
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIF_PERM) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            val cb = pendingNotifPermResult
+            pendingNotifPermResult = null
+            cb?.success(granted)
         }
     }
 

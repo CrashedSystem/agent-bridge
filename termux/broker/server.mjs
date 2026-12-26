@@ -245,9 +245,9 @@ export async function startBroker({
         if (engineFilter) {
           return sendJson(res, 200, { sessions: await engines.get(engineFilter).listSessions() });
         }
-        for (const a of engines.adapters.values()) {
-          if (a.status === 'running') await a.listSessions().catch(() => {});
-        }
+        await Promise.all(
+          Array.from(engines.adapters.values()).map((a) => a.listSessions().catch(() => {})),
+        );
         return sendJson(res, 200, { sessions: store.list() });
       }
 
@@ -283,6 +283,9 @@ export async function startBroker({
           return sendJson(res, 200, await adapter.deleteSession(sessionId));
         }
         if (sub === 'messages' && method === 'GET') {
+          if (typeof adapter.loadSession === 'function') {
+            await adapter.loadSession(sessionId).catch(() => {});
+          }
           const rec = store.upsertSession(engineId, sessionId);
           return sendJson(res, 200, store.snapshotOf(rec));
         }

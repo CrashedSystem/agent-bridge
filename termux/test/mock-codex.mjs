@@ -45,7 +45,39 @@ rl.on('line', (line) => {
   } else if (msg.method === 'thread/start') {
     send({ id: msg.id, result: { thread: { id: 'cx_thread_1' }, model: 'gpt-5.3-codex' } });
   } else if (msg.method === 'thread/list') {
-    send({ id: msg.id, result: { data: [{ id: 'cx_thread_1', name: 'Mock Thread', cwd: '/tmp', updatedAt: Math.floor(Date.now() / 1000) }] } });
+    send({
+      id: msg.id,
+      result: {
+        data: [
+          { id: 'cx_existing_1', name: 'Existing Codex Thread', cwd: '/tmp', updatedAt: Math.floor(Date.now() / 1000) - 30 },
+        ],
+      },
+    });
+  } else if (msg.method === 'thread/resume' || msg.method === 'thread/read') {
+    const tid = msg.params.threadId;
+    send({
+      id: msg.id,
+      result: {
+        thread: {
+          id: tid,
+          name: tid === 'cx_existing_1' ? 'Existing Codex Thread' : 'Codex Thread',
+          cwd: '/tmp',
+          model: 'gpt-5.3-codex',
+          turns:
+            tid === 'cx_existing_1'
+              ? [
+                  {
+                    id: 'turn_old_1',
+                    items: [
+                      { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'Previous Codex prompt' }] },
+                      { id: 'a1', type: 'agentMessage', text: 'Previous Codex reply' },
+                    ],
+                  },
+                ]
+              : [],
+        },
+      },
+    });
   } else if (msg.method === 'turn/start') {
     const threadId = msg.params.threadId;
     const text = msg.params.input?.[0]?.text || '';

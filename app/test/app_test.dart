@@ -124,17 +124,39 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     expect(find.text('OpenCode'), findsOneWidget);
-    expect(find.text('Codex'), findsOneWidget);
-    expect(find.text('DSH'), findsOneWidget);
-    expect(find.text('파일'), findsOneWidget);
-    expect(find.text('터미널'), findsOneWidget);
-    expect(find.text('Diff'), findsOneWidget);
+    expect(find.text('Claude Sonnet 4'), findsOneWidget);
+    expect(find.text('Diff 보기'), findsOneWidget);
     expect(find.text('실행 계획 (1/2)'), findsOneWidget);
     expect(find.text('screen.png'), findsOneWidget);
     expect(find.text('main.dart'), findsOneWidget);
     expect(find.text('Reasoning'), findsOneWidget);
     expect(find.text('git status'), findsOneWidget);
     expect(find.text('Run shell command'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    ctrl.dispose();
+  });
+
+  testWidgets('ChatScreen empty state renders engine switcher pills and 2x2 starter cards', (tester) async {
+    final ctrl = AppController();
+    ctrl.bootPhase = BootPhase.ready;
+    ctrl.engines = const [
+      EngineInfo(id: 'opencode', name: 'OpenCode', priority: 1, protocol: 'acp-stdio', status: 'running', installed: true),
+      EngineInfo(id: 'codex', name: 'Codex', priority: 2, protocol: 'codex-app-server', status: 'stopped', installed: true),
+      EngineInfo(id: 'dsh', name: 'DSH', priority: 3, protocol: 'dsh-web-mux', status: 'stopped', installed: true),
+    ];
+    ctrl.activeEngineId = 'opencode';
+
+    await tester.pumpWidget(AgentBridgeApp(controller: ctrl));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('OpenCode'), findsWidgets);
+    expect(find.text('Codex'), findsOneWidget);
+    expect(find.text('DSH'), findsOneWidget);
+    expect(find.text('터미널'), findsOneWidget);
+    expect(find.text('워크스페이스 파악'), findsOneWidget);
+    expect(find.text('변경점 정리'), findsOneWidget);
 
     await tester.pumpWidget(const SizedBox.shrink());
     ctrl.dispose();

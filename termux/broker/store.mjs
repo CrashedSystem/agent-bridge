@@ -102,6 +102,20 @@ export class SessionStore extends EventEmitter {
     };
   }
 
+  hydrateMessages(engine, sessionId, messages, metaPatch = {}, { force = false } = {}) {
+    const rec = this.upsertSession(engine, sessionId, metaPatch);
+    if (!Array.isArray(messages) || messages.length === 0) return rec;
+    if (!force && rec.messages.length > 0) return rec;
+    rec.messages = messages.slice(-MAX_MESSAGES_PER_SESSION);
+    if ((!rec.title || rec.title === 'New Chat' || rec.title === 'Codex Thread' || rec.title === 'DSH Session')) {
+      const firstUser = rec.messages.find((m) => m.role === 'user' && m.text && m.text.trim());
+      if (firstUser) {
+        rec.title = firstUser.text.trim().split('\n')[0].slice(0, 48);
+      }
+    }
+    return rec;
+  }
+
   appendUserMessage(engine, sessionId, { requestId, text, attachments = [] }) {
     const rec = this.upsertSession(engine, sessionId);
     const msg = {

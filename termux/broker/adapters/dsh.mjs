@@ -6,8 +6,10 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DNS_PRELOAD = path.resolve(__dirname, '../../dns.mjs');
@@ -19,6 +21,17 @@ function hasCommand(bin) {
   } catch {
     return false;
   }
+}
+
+function parseTimestamp(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const p = Date.parse(v);
+    if (!Number.isNaN(p)) return p;
+  }
+  return Date.now();
 }
 
 export class DshAdapter {
@@ -42,6 +55,9 @@ export class DshAdapter {
     this.defaultCwd = process.env.AGENT_BRIDGE_CWD || process.env.HOME || '/';
     this._followed = new Map();
     this._approvals = new Map();
+    this._loadedSessions = new Set();
+    this._sessionFiles = new Map(); // sessionId -> file path on disk
+    this._lastDiskScanAt = 0;
   }
 
   info() {
@@ -459,8 +475,9 @@ export class DshAdapter {
 
   async createSession({ cwd, model } = {}) {
     await this.ensureRunning();
-    const res = await this._rpcCall('session/create', { request: {} });
+    const res = await this._rpcCall('session/create', { request: cwd ? { cwd } : {} });
     const sessionId = res?.sessionId || res?.id || res?.session?.id || `dsh_${crypto.randomUUID()}`;
+    this._loadedSessions.add(sessionId);
     const rec = this.store.upsertSession(this.id, sessionId, {
       cwd: cwd || this.defaultCwd,
       model: model || this.models[0]?.id || null,
@@ -474,18 +491,232 @@ export class DshAdapter {
     if (this.status === 'running' && this.cookieHeader) {
       try {
         const res = await this._rpcCall('session/list', { _request: {} });
-        const rows = Array.isArray(res) ? res : res?.sessions || [];
+        const rows = Array.isArray(res) ? res : res?.items || res?.sessions || [];
         for (const row of rows) {
-          const id = row?.id || row?.sessionId;
+          const id = row?.sessionId || row?.id;
           if (!id || row.archived) continue;
+          const projTitle = row.projections?.values?.title || row.projections?.title;
           this.store.upsertSession(this.id, id, {
-            title: row.title || 'DSH Session',
-            updatedAt: row.updatedAt ? Date.parse(row.updatedAt) || Date.now() : Date.now(),
+            title: row.title || projTitle || 'DSH Session',
+            cwd: row.cwd || this.defaultCwd,
+            updatedAt: parseTimestamp(row.updatedAt || row.createdAt),
           });
         }
       } catch {}
     }
+
+    if (!process.env.AGENT_BRIDGE_DSH_CMD && Date.now() - this._lastDiskScanAt > 4000) {
+      this._lastDiskScanAt = Date.now();
+      this._scanDshDiskSessions();
+    }
+
     return this.store.list(this.id);
+  }
+
+  _scanDshDiskSessions() {
+    const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const root = path.join(dshHome, 'sessions');
+    if (!fs.existsSync(root)) return;
+    try {
+      for (const proj of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!proj.isDirectory()) continue;
+        const projDir = path.join(root, proj.name);
+        for (const sess of fs.readdirSync(projDir, { withFileTypes: true })) {
+          if (!sess.isDirectory()) continue;
+          const sessDir = path.join(projDir, sess.name);
+          const files = fs.readdirSync(sessDir);
+          const logName = files.find((n) => /^session\.v4\.jsonl(?:\.zstd)?$/.test(n));
+          if (!logName) continue;
+          const fullPath = path.join(sessDir, logName);
+          this._sessionFiles.set(sess.name, fullPath);
+          const stat = fs.statSync(fullPath);
+          const meta = this._peekDshFileMeta(fullPath);
+          if (meta?.origin === 'subagent') continue;
+          this.store.upsertSession(this.id, sess.name, {
+            title: meta?.title || meta?.firstPrompt || 'DSH Session',
+            cwd: meta?.cwd || this.defaultCwd,
+            updatedAt: stat.mtimeMs,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  _readDshLogLines(filePath) {
+    try {
+      const rawBuf = fs.readFileSync(filePath);
+      let text;
+      if (filePath.endsWith('.zstd')) {
+        if (typeof zlib.zstdDecompressSync === 'function') {
+          text = zlib.zstdDecompressSync(rawBuf).toString('utf8');
+        } else {
+          return [];
+        }
+      } else {
+        text = rawBuf.toString('utf8');
+      }
+      return text.split(/\r?\n/).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  _peekDshFileMeta(filePath) {
+    const lines = this._readDshLogLines(filePath);
+    if (lines.length === 0) return null;
+    let header = null;
+    let title = null;
+    let firstPrompt = null;
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line);
+        if (!header) {
+          header = obj;
+          continue;
+        }
+        if (obj.type === 'session/title' && obj.data?.title) title = obj.data.title;
+        if (!firstPrompt && obj.type === 'user/message') {
+          const blocks = Array.isArray(obj.data?.content) ? obj.data.content : [];
+          const txt = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
+          if (txt) firstPrompt = txt.split('\n')[0].slice(0, 48);
+        }
+      } catch {}
+    }
+    return { origin: header?.origin, cwd: header?.cwd, title, firstPrompt };
+  }
+
+  _parseDshEvents(events) {
+    const msgs = [];
+    let currentAsst = null;
+    const ensureAsst = () => {
+      if (!currentAsst) {
+        currentAsst = {
+          id: `dsh_a_${msgs.length}`,
+          role: 'assistant',
+          text: '',
+          thinking: '',
+          tools: [],
+          attachments: [],
+          status: 'done',
+          createdAt: Date.now(),
+        };
+        msgs.push(currentAsst);
+      }
+      return currentAsst;
+    };
+    const textOf = (content) =>
+      Array.isArray(content)
+        ? content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('')
+        : typeof content === 'string'
+          ? content
+          : '';
+
+    for (const ev of events) {
+      if (!ev) continue;
+      const type = ev.type || ev.kind;
+      const d = ev.data || ev;
+      if (type === 'user/message') {
+        if (d.source?.kind && d.source.kind !== 'user') continue;
+        const text = textOf(d.content);
+        if (text.trim()) {
+          currentAsst = null;
+          msgs.push({
+            id: d.id || `dsh_u_${msgs.length}`,
+            role: 'user',
+            text,
+            thinking: '',
+            tools: [],
+            attachments: [],
+            status: 'done',
+            createdAt: parseTimestamp(ev.time),
+          });
+        }
+      } else if (type === 'assistant/message') {
+        const a = ensureAsst();
+        const blocks = Array.isArray(d.message?.content) ? d.message.content : Array.isArray(d.content) ? d.content : [];
+        for (const b of blocks) {
+          if (b.type === 'reasoning' && b.text) a.thinking += b.text;
+          else if (b.type === 'text' && b.text) a.text += (a.text ? '\n' : '') + b.text;
+        }
+      } else if (type === 'tool/call') {
+        const a = ensureAsst();
+        a.tools.push({
+          callId: d.callId || d.id || `dsh_tc_${a.tools.length}`,
+          name: d.name || d.toolName || 'tool',
+          title: d.title || d.name || 'Tool',
+          input: typeof d.arguments === 'string' ? d.arguments : JSON.stringify(d.arguments ?? d.input ?? {}, null, 2),
+          output: '',
+          diff: null,
+          status: 'completed',
+        });
+      } else if (type === 'tool/result') {
+        const a = ensureAsst();
+        const cid = d.message?.toolCallId || d.callId;
+        const t = a.tools.find((x) => x.callId === cid);
+        const out = d.message ? textOf(d.message.content) : typeof d.output === 'string' ? d.output : JSON.stringify(d.output ?? '');
+        if (t) {
+          t.output = out;
+          t.status = d.message?.isError || d.ok === false ? 'error' : 'completed';
+        }
+      }
+    }
+    return msgs;
+  }
+
+  async loadSession(sessionId) {
+    const existing = this.store.get(this.id, sessionId);
+    if (this._loadedSessions.has(sessionId) && existing && existing.messages.length > 0) {
+      return;
+    }
+
+    // 1) Try live RPC session/projections + session/page if running
+    if (this.status === 'running' && this.cookieHeader) {
+      this._ensureFollow(sessionId);
+      try {
+        const proj = await this._rpcCall('session/projections', { request: { sessionId } }).catch(() => null);
+        const throughSeq = Number(proj?.asOfSeq || proj?.logSeq || 0);
+        const page = await this._rpcCall('session/page', {
+          request: {
+            address: { kind: 'session', sessionId },
+            ...(throughSeq > 0 ? { throughSeq } : {}),
+            maxMessages: 200,
+          },
+        });
+        const records = Array.isArray(page?.records) ? page.records : [];
+        const events = records.map((r) => r?.event || r).filter(Boolean);
+        const msgs = this._parseDshEvents(events);
+        if (msgs.length > 0) {
+          this._loadedSessions.add(sessionId);
+          this.store.hydrateMessages(this.id, sessionId, msgs, {
+            title: proj?.values?.title || undefined,
+          });
+          return;
+        }
+      } catch {}
+    }
+
+    // 2) Disk fallback (~/.dsh/sessions/*/*/session.v4.jsonl)
+    if (!this._sessionFiles.has(sessionId) && !process.env.AGENT_BRIDGE_DSH_CMD) {
+      this._scanDshDiskSessions();
+    }
+    const filePath = this._sessionFiles.get(sessionId);
+    if (filePath) {
+      const lines = this._readDshLogLines(filePath);
+      const events = [];
+      let title = null;
+      for (let i = 1; i < lines.length; i++) {
+        try {
+          const obj = JSON.parse(lines[i]);
+          if (obj.type === 'session/title' && obj.data?.title) title = obj.data.title;
+          else events.push(obj);
+        } catch {}
+      }
+      const msgs = this._parseDshEvents(events);
+      if (msgs.length > 0) {
+        this._loadedSessions.add(sessionId);
+        this.store.hydrateMessages(this.id, sessionId, msgs, { title: title || undefined });
+      }
+    }
   }
 
   async setModel(sessionId, model) {

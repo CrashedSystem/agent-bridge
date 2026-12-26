@@ -66,6 +66,36 @@ rl.on('line', (line) => {
         },
       },
     });
+  } else if (msg.method === 'session/list') {
+    send({
+      id: msg.id,
+      result: {
+        sessions: [
+          { sessionId: 'oc_existing_1', title: 'Existing OpenCode Chat', cwd: '/tmp', updatedAt: Date.now() - 60000 },
+        ],
+      },
+    });
+  } else if (msg.method === 'session/load') {
+    const sid = msg.params.sessionId;
+    if (sid === 'oc_existing_1') {
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Previous OpenCode question' } } },
+      });
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Previous OpenCode answer' } } },
+      });
+    }
+    send({
+      id: msg.id,
+      result: {
+        models: {
+          currentModelId: 'anthropic/claude-sonnet-4',
+          availableModels: [{ modelId: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' }],
+        },
+      },
+    });
   } else if (msg.method === 'session/prompt') {
     const sid = msg.params.sessionId;
     const text = msg.params.prompt?.[0]?.text || '';

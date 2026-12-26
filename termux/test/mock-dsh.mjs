@@ -38,14 +38,41 @@ const server = http.createServer(async (req, res) => {
 
     if (ep === 'session/create') {
       const id = `dsh_s_${sessions.size + 1}`;
-      sessions.set(id, { id, title: 'DSH Chat', updatedAt: new Date().toISOString() });
+      sessions.set(id, { sessionId: id, projections: { values: { title: 'DSH Chat' } }, updatedAt: Date.now() });
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ result: { ok: true, value: { sessionId: id } } }));
       return;
     }
     if (ep === 'session/list') {
+      const items = [
+        {
+          sessionId: 'dsh_existing_1',
+          cwd: '/tmp',
+          updatedAt: Date.now() - 45000,
+          projections: { kind: 'sequenced', asOfSeq: 4, values: { title: 'Existing DSH Chat' } },
+        },
+        ...Array.from(sessions.values()),
+      ];
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: Array.from(sessions.values()) } }));
+      res.end(JSON.stringify({ result: { ok: true, value: { items } } }));
+      return;
+    }
+    if (ep === 'session/projections') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ result: { ok: true, value: { asOfSeq: 4, values: { title: 'Existing DSH Chat' } } } }));
+      return;
+    }
+    if (ep === 'session/page') {
+      const sid = args.request?.address?.sessionId || args.request?.sessionId;
+      const records =
+        sid === 'dsh_existing_1'
+          ? [
+              { event: { seq: 1, time: Date.now() - 46000, type: 'user/message', data: { id: 'du1', content: [{ type: 'text', text: 'Previous DSH question' }] } } },
+              { event: { seq: 2, time: Date.now() - 45000, type: 'assistant/message', data: { message: { id: 'da1', content: [{ type: 'text', text: 'Previous DSH answer' }] } } } },
+            ]
+          : [];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ result: { ok: true, value: { records, hasMore: false } } }));
       return;
     }
     if (ep === 'session/prompt') {

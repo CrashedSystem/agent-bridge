@@ -1,9 +1,15 @@
 // Priority 1 Adapter: OpenCode via official ACP (`opencode acp`, JSON-RPC 2.0 over stdio).
 // Supports streaming text/thinking, tool calls, diffs, Plan/Todo, bidirectional permissions,
 // image attachments, model selection, session fork/compact/rename/delete, and slash commands.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { StdioJsonRpc } from '../jsonrpc.mjs';
+
+const execFileAsync = promisify(execFile);
 
 function extractText(content) {
   if (!content) return '';
@@ -32,6 +38,17 @@ function extractDiff(call) {
   return diffs.length ? diffs.join('\n\n') : null;
 }
 
+function parseTimestamp(v) {
+  if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n < 1e12 ? n * 1000 : n;
+    const p = Date.parse(v);
+    if (!Number.isNaN(p)) return p;
+  }
+  return Date.now();
+}
+
 export class OpenCodeAdapter {
   constructor({ store, log }) {
     this.id = 'opencode';
@@ -49,6 +66,9 @@ export class OpenCodeAdapter {
     this.models = [];
     this.defaultCwd = process.env.AGENT_BRIDGE_CWD || process.env.HOME || '/';
     this._approvals = new Map();
+    this._loadedSessions = new Set();
+    this._replayBuffers = new Map(); // sessionId -> ChatMessage[] during session/load
+    this._lastCliScanAt = 0;
   }
 
   info() {
@@ -195,6 +215,7 @@ export class OpenCodeAdapter {
       mcpServers: [],
     });
     const sessionId = res?.sessionId || `oc_${crypto.randomUUID()}`;
+    this._loadedSessions.add(sessionId);
     if (Array.isArray(res?.models?.availableModels)) {
       this.models = res.models.availableModels.map((m) => ({
         id: m.modelId || m.id || String(m),
@@ -214,7 +235,191 @@ export class OpenCodeAdapter {
   }
 
   async listSessions() {
+    // 1) Live ACP session/list if running
+    if (this.status === 'running' && this.rpc) {
+      try {
+        let res;
+        try {
+          res = await this.rpc.request('session/list', { cwd: this.defaultCwd }, { timeoutMs: 4000 });
+        } catch {
+          res = await this.rpc.request('session/list', {}, { timeoutMs: 4000 });
+        }
+        const rows = Array.isArray(res) ? res : res?.sessions || res?.items || [];
+        for (const row of rows) {
+          const id = row?.sessionId || row?.id;
+          if (!id) continue;
+          this.store.upsertSession(this.id, id, {
+            title: row.title || row.name || row.summary || undefined,
+            cwd: row.cwd || row.directory || this.defaultCwd,
+            updatedAt: parseTimestamp(row.updatedAt || row.updated || row.time?.updated),
+          });
+        }
+      } catch {}
+    }
+
+    // 2) CLI / local disk discovery when not using a mock override (works even before Start!)
+    if (!process.env.AGENT_BRIDGE_OPENCODE_CMD && Date.now() - this._lastCliScanAt > 4000) {
+      this._lastCliScanAt = Date.now();
+      await this._scanLocalSessions().catch(() => {});
+    }
+
     return this.store.list(this.id);
+  }
+
+  async _scanLocalSessions() {
+    // Try `opencode session list --format json` first (supports both SQLite & JSON storage)
+    try {
+      const { stdout } = await execFileAsync('opencode', ['session', 'list', '--format', 'json'], {
+        cwd: this.defaultCwd,
+        timeout: 3500,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const parsed = JSON.parse(stdout.trim() || '[]');
+      const rows = Array.isArray(parsed) ? parsed : parsed?.sessions || parsed?.items || [];
+      for (const row of rows.slice(0, 50)) {
+        const id = row?.id || row?.sessionId;
+        if (!id) continue;
+        this.store.upsertSession(this.id, id, {
+          title: row.title || row.name || undefined,
+          cwd: row.directory || row.cwd || this.defaultCwd,
+          updatedAt: parseTimestamp(row.updated || row.updatedAt || row.time?.updated || row.created),
+        });
+      }
+      if (rows.length > 0) return;
+    } catch {}
+
+    // Fallback: scan ~/.local/share/opencode/storage/session/*/*.json
+    const root = path.join(os.homedir(), '.local', 'share', 'opencode', 'storage', 'session');
+    if (!fs.existsSync(root)) return;
+    try {
+      for (const proj of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!proj.isDirectory()) continue;
+        const projDir = path.join(root, proj.name);
+        for (const f of fs.readdirSync(projDir, { withFileTypes: true })) {
+          if (!f.isFile() || !f.name.endsWith('.json')) continue;
+          try {
+            const raw = JSON.parse(fs.readFileSync(path.join(projDir, f.name), 'utf8'));
+            const id = raw?.id;
+            if (!id || raw.parentID) continue;
+            this.store.upsertSession(this.id, id, {
+              title: raw.title || undefined,
+              cwd: raw.directory || this.defaultCwd,
+              updatedAt: parseTimestamp(raw.time?.updated || raw.time?.created),
+            });
+          } catch {}
+        }
+      }
+    } catch {}
+  }
+
+  async loadSession(sessionId) {
+    const existing = this.store.get(this.id, sessionId);
+    if (this._loadedSessions.has(sessionId) && existing && existing.messages.length > 0) {
+      return;
+    }
+
+    // Attempt ACP session/load (replays conversation as session/update notifications)
+    if (this.status === 'running' && this.rpc) {
+      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+    } else if (!process.env.AGENT_BRIDGE_OPENCODE_CMD) {
+      // If stopped, try CLI export first so opening history is instant without waiting for boot
+      const hydrated = await this._loadViaCliExport(sessionId);
+      if (!hydrated) {
+        await this.ensureRunning();
+        await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+      }
+    } else {
+      await this.ensureRunning();
+      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+    }
+  }
+
+  async _loadViaAcp(sessionId, cwd) {
+    const buf = [];
+    this._replayBuffers.set(sessionId, buf);
+    try {
+      const res = await this.rpc.request(
+        'session/load',
+        { sessionId, cwd: cwd || this.defaultCwd, mcpServers: [] },
+        { timeoutMs: 15_000 },
+      );
+      this._loadedSessions.add(sessionId);
+      if (Array.isArray(res?.models?.availableModels)) {
+        this.models = res.models.availableModels.map((m) => ({
+          id: m.modelId || m.id || String(m),
+          name: m.name || m.modelId || String(m),
+        }));
+        this.store.emit('engine', this.info());
+      }
+      if (buf.length > 0) {
+        this.store.hydrateMessages(this.id, sessionId, buf, {
+          model: res?.models?.currentModelId || undefined,
+        });
+      }
+    } catch (err) {
+      this.log(`session/load ${sessionId} skipped: ${err.message}`);
+      if (!process.env.AGENT_BRIDGE_OPENCODE_CMD) {
+        await this._loadViaCliExport(sessionId).catch(() => {});
+      }
+    } finally {
+      this._replayBuffers.delete(sessionId);
+    }
+  }
+
+  async _loadViaCliExport(sessionId) {
+    try {
+      const { stdout } = await execFileAsync('opencode', ['export', sessionId], {
+        cwd: this.defaultCwd,
+        timeout: 6000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const data = JSON.parse(stdout.trim() || '{}');
+      const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
+      const msgs = [];
+      for (const m of rawMsgs) {
+        const info = m.info || m;
+        const role = info.role === 'user' ? 'user' : 'assistant';
+        const parts = Array.isArray(m.parts) ? m.parts : [];
+        let text = '';
+        let thinking = '';
+        const tools = [];
+        for (const p of parts) {
+          if (p.type === 'text' && p.text) text += (text ? '\n' : '') + p.text;
+          else if (p.type === 'reasoning' && p.text) thinking += p.text;
+          else if (p.type === 'tool') {
+            tools.push({
+              callId: p.callID || p.id || `tc_${tools.length}`,
+              name: p.tool || 'tool',
+              title: p.state?.title || p.tool || 'Tool',
+              input: p.state?.input ? JSON.stringify(p.state.input, null, 2) : '',
+              output: typeof p.state?.output === 'string' ? p.state.output : '',
+              diff: null,
+              status: p.state?.status === 'error' ? 'error' : 'completed',
+            });
+          }
+        }
+        if (text || thinking || tools.length) {
+          msgs.push({
+            id: info.id || `oc_h_${msgs.length}`,
+            role,
+            text,
+            thinking,
+            tools,
+            attachments: [],
+            status: 'done',
+            createdAt: parseTimestamp(info.time?.created),
+          });
+        }
+      }
+      if (msgs.length > 0) {
+        this.store.hydrateMessages(this.id, sessionId, msgs, {
+          title: data.info?.title || undefined,
+          cwd: data.info?.directory || undefined,
+        });
+        return true;
+      }
+    } catch {}
+    return false;
   }
 
   async setModel(sessionId, model) {
@@ -237,6 +442,7 @@ export class OpenCodeAdapter {
   }
 
   async deleteSession(sessionId) {
+    this._loadedSessions.delete(sessionId);
     this.store.delete(this.id, sessionId);
     return { deleted: true };
   }
@@ -247,6 +453,7 @@ export class OpenCodeAdapter {
     try {
       const res = await this.rpc.request('session/fork', { sessionId, cwd: orig?.cwd || this.defaultCwd });
       const newId = res?.sessionId || `oc_${crypto.randomUUID()}`;
+      this._loadedSessions.add(newId);
       const rec = this.store.upsertSession(this.id, newId, {
         title: `${orig?.title || 'Chat'} (fork)`,
         cwd: orig?.cwd || this.defaultCwd,
@@ -265,6 +472,10 @@ export class OpenCodeAdapter {
 
   async prompt(sessionId, { text, requestId, resolvedAttachments = [] } = {}) {
     await this.ensureRunning();
+    if (!this._loadedSessions.has(sessionId)) {
+      const existing = this.store.get(this.id, sessionId);
+      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+    }
     this.store.appendUserMessage(this.id, sessionId, { requestId, text, attachments: resolvedAttachments });
     const turnId = `oc_turn_${Date.now()}`;
     this.store.emitEvent(this.id, sessionId, 'turn.start', { turnId });
@@ -341,11 +552,84 @@ export class OpenCodeAdapter {
     return { outcome: 'cancelled' };
   }
 
+  _appendReplay(buf, role, patch) {
+    const last = buf[buf.length - 1];
+    if (last && last.role === role) {
+      if (patch.text) last.text += patch.text;
+      if (patch.thinking) last.thinking += patch.thinking;
+      if (patch.tool) {
+        const idx = last.tools.findIndex((t) => t.callId === patch.tool.callId);
+        if (idx >= 0) Object.assign(last.tools[idx], patch.tool);
+        else last.tools.push(patch.tool);
+      }
+      return;
+    }
+    buf.push({
+      id: `oc_r_${buf.length}_${Date.now()}`,
+      role,
+      text: patch.text || '',
+      thinking: patch.thinking || '',
+      tools: patch.tool ? [patch.tool] : [],
+      attachments: [],
+      status: 'done',
+      createdAt: Date.now(),
+    });
+  }
+
   _onNotification(method, params) {
     if (method !== 'session/update') return;
     const sessionId = params.sessionId;
     const update = params.update;
     if (!sessionId || !update) return;
+
+    const replayBuf = this._replayBuffers.get(sessionId);
+    if (replayBuf) {
+      switch (update.sessionUpdate) {
+        case 'user_message_chunk': {
+          const text = extractText(update.content);
+          if (text) this._appendReplay(replayBuf, 'user', { text });
+          return;
+        }
+        case 'agent_message_chunk': {
+          const text = extractText(update.content);
+          if (text) this._appendReplay(replayBuf, 'assistant', { text });
+          return;
+        }
+        case 'agent_thought_chunk': {
+          const text = extractText(update.content);
+          if (text) this._appendReplay(replayBuf, 'assistant', { thinking: text });
+          return;
+        }
+        case 'tool_call': {
+          this._appendReplay(replayBuf, 'assistant', {
+            tool: {
+              callId: update.toolCallId || `tc_${Date.now()}`,
+              name: update.kind || update.title || 'tool',
+              title: update.title || update.kind || 'Tool',
+              input: update.rawInput ? JSON.stringify(update.rawInput, null, 2) : '',
+              output: extractText(update.content),
+              diff: extractDiff(update),
+              status: update.status || 'completed',
+            },
+          });
+          return;
+        }
+        case 'tool_call_update': {
+          this._appendReplay(replayBuf, 'assistant', {
+            tool: {
+              callId: update.toolCallId || `tc_${Date.now()}`,
+              title: update.title || 'Tool',
+              output: update.content ? extractText(update.content) : '',
+              diff: extractDiff(update),
+              status: update.status || 'completed',
+            },
+          });
+          return;
+        }
+        default:
+          break;
+      }
+    }
 
     switch (update.sessionUpdate) {
       case 'agent_message_chunk': {

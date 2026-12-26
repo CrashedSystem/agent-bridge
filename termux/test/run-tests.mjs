@@ -275,6 +275,29 @@ async function run() {
     ws.close();
     console.log('PASS 6. DSH web E2E (cookie exchange + RPC + /api/remote.mux)');
 
+    // 6b. Existing session discovery + message history hydration across OpenCode, Codex, and DSH
+    const allSessRes = await reqJson(port, 'GET', '/v1/sessions', { token });
+    const allIds = new Set(allSessRes.json.sessions.map((s) => `${s.engine}:${s.id}`));
+    assert.ok(allIds.has('opencode:oc_existing_1'), 'OpenCode existing session missing');
+    assert.ok(allIds.has('codex:cx_existing_1'), 'Codex existing session missing');
+    assert.ok(allIds.has('dsh:dsh_existing_1'), 'DSH existing session missing');
+
+    const ocHist = await reqJson(port, 'GET', '/v1/sessions/opencode/oc_existing_1/messages', { token });
+    assert.equal(ocHist.json.messages.length, 2);
+    assert.match(ocHist.json.messages[0].text, /Previous OpenCode question/);
+    assert.match(ocHist.json.messages[1].text, /Previous OpenCode answer/);
+
+    const cxHist = await reqJson(port, 'GET', '/v1/sessions/codex/cx_existing_1/messages', { token });
+    assert.equal(cxHist.json.messages.length, 2);
+    assert.match(cxHist.json.messages[0].text, /Previous Codex prompt/);
+    assert.match(cxHist.json.messages[1].text, /Previous Codex reply/);
+
+    const dshHist = await reqJson(port, 'GET', '/v1/sessions/dsh/dsh_existing_1/messages', { token });
+    assert.equal(dshHist.json.messages.length, 2);
+    assert.match(dshHist.json.messages[0].text, /Previous DSH question/);
+    assert.match(dshHist.json.messages[1].text, /Previous DSH answer/);
+    console.log('PASS 6b. Existing session discovery & history hydration (OpenCode + Codex + DSH)');
+
     // 7. agent-keeper E2E
     const sharedDir = path.join(tmpDir, 'shared');
     const keeperRun = path.join(tmpDir, 'keeper-run');

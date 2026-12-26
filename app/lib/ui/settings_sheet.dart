@@ -3,123 +3,327 @@ import 'package:material_ui/material_ui.dart';
 import '../core/app_controller.dart';
 import '../theme/app_theme.dart';
 import '../theme/palette.dart';
+import 'widgets/glass_bar.dart';
 
-class SettingsSheet extends StatelessWidget {
+class SettingsSheet extends StatefulWidget {
   const SettingsSheet({super.key, required this.controller});
 
   final AppController controller;
 
   @override
+  State<SettingsSheet> createState() => _SettingsSheetState();
+}
+
+class _SettingsSheetState extends State<SettingsSheet> {
+  late final TextEditingController _cwdCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _cwdCtrl = TextEditingController(text: widget.controller.defaultCwd);
+  }
+
+  @override
+  void dispose() {
+    _cwdCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final ext = MistThemeExt.of(context);
-    final creds = controller.credentials;
+    final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
 
     return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 38,
-                  height: 4,
-                  decoration: BoxDecoration(color: ext.hairline, borderRadius: BorderRadius.circular(999)),
-                ),
-              ),
-              const SizedBox(height: 16),
-              const Text('설정', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-              const SizedBox(height: 16),
-              Text('테마', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: ext.muted)),
-              const SizedBox(height: 8),
-              SegmentedButton<ThemeMode>(
-                segments: const [
-                  ButtonSegment(value: ThemeMode.system, label: Text('시스템')),
-                  ButtonSegment(value: ThemeMode.light, label: Text('라이트')),
-                  ButtonSegment(value: ThemeMode.dark, label: Text('다크')),
-                ],
-                selected: {controller.themeMode},
-                onSelectionChanged: (s) => controller.setThemeMode(s.first),
-              ),
-              const SizedBox(height: 16),
-              Text('강조색 (Mist Glass)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: ext.muted)),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final preset in AccentPreset.values)
-                    ChoiceChip(
-                      label: Text(preset.label),
-                      avatar: CircleAvatar(
-                        backgroundColor: Theme.of(context).brightness == Brightness.dark
-                            ? preset.darkPrimary
-                            : preset.lightPrimary,
-                        radius: 6,
+      animation: widget.controller,
+      builder: (context, _) {
+        final ctrl = widget.controller;
+        final creds = ctrl.credentials;
+
+        return MistSheetShell(
+          padding: EdgeInsets.fromLTRB(20, 10, 20, 20 + MediaQuery.viewInsetsOf(context).bottom),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text('설정', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700, letterSpacing: -0.3)),
+                const SizedBox(height: 16),
+
+                // ── Notifications Section ─────────────────────────────────
+                _sectionTitle(context, '알림'),
+                const SizedBox(height: 8),
+                GlassSurface(
+                  tier: GlassTier.card,
+                  borderRadius: BorderRadius.circular(18),
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  child: Column(
+                    children: [
+                      if (!ctrl.notificationPermissionGranted)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
+                          child: Row(
+                            children: [
+                              Icon(Icons.notifications_off_outlined, size: 18, color: ext.warn),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  'Android 알림 권한이 꺼져 있어요.',
+                                  style: TextStyle(fontSize: 13, color: ext.warn, fontWeight: FontWeight.w600),
+                                ),
+                              ),
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                  minimumSize: Size.zero,
+                                ),
+                                onPressed: () async {
+                                  final ok = await ctrl.requestNotificationPermission();
+                                  if (!ok) await ctrl.platform.openNotificationSettings();
+                                },
+                                child: const Text('권한 허용', style: TextStyle(fontSize: 12.5)),
+                              ),
+                            ],
+                          ),
+                        ),
+                      SwitchListTile(
+                        title: const Text('응답 완료 · 오류 알림', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                        subtitle: Text('백그라운드나 다른 세션에서 응답이 끝나면 알립니다.', style: TextStyle(fontSize: 12, color: ext.faint)),
+                        value: ctrl.notifyOnTurnComplete,
+                        onChanged: ctrl.setNotifyOnTurnComplete,
                       ),
-                      selected: controller.accent == preset,
-                      onSelected: (_) => controller.setAccent(preset),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('글래스 블러 효과'),
-                subtitle: Text('저사양 기기에서 끄면 렌더링이 더 빨라집니다', style: TextStyle(fontSize: 12, color: ext.faint)),
-                value: controller.glassBlur,
-                onChanged: controller.setGlassBlur,
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('스트리밍 중 백그라운드 유지 (FGS)'),
-                subtitle: Text('Android 12+ 동결로 소켓이 끊기는 것을 방지합니다', style: TextStyle(fontSize: 12, color: ext.faint)),
-                value: controller.keepAliveDuringTurn,
-                onChanged: controller.setKeepAliveDuringTurn,
-              ),
-              const Divider(height: 24),
-              if (creds != null)
-                Text(
-                  '연결: 127.0.0.1:${creds.port} · 토큰 ****${creds.token.substring(creds.token.length - 6)}',
-                  style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: ext.muted),
+                      const Divider(indent: 16, endIndent: 16),
+                      SwitchListTile(
+                        title: const Text('도구 승인 요청 알림 (긴급)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                        subtitle: Text('명령 실행이나 파일 수정 승인이 필요할 때 상단 배너로 알립니다.', style: TextStyle(fontSize: 12, color: ext.faint)),
+                        value: ctrl.notifyOnApproval,
+                        onChanged: ctrl.setNotifyOnApproval,
+                      ),
+                      const Divider(indent: 16, endIndent: 16),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                icon: const Icon(Icons.notifications_active_outlined, size: 16),
+                                label: const Text('테스트 알림'),
+                                onPressed: ctrl.sendTestNotification,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                icon: const Icon(Icons.settings_outlined, size: 16),
+                                label: const Text('시스템 알림 설정'),
+                                onPressed: () => ctrl.platform.openNotificationSettings(),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.key_rounded, size: 17),
-                      label: const Text('토큰 회전'),
-                      onPressed: () async {
-                        await controller.rotateToken();
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('새 토큰으로 회전 완료'), behavior: SnackBarBehavior.floating),
-                          );
-                        }
-                      },
-                    ),
+                const SizedBox(height: 18),
+
+                // ── Appearance Section ────────────────────────────────────
+                _sectionTitle(context, '화면 스타일'),
+                const SizedBox(height: 8),
+                GlassSurface(
+                  tier: GlassTier.card,
+                  borderRadius: BorderRadius.circular(18),
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          for (final (mode, label) in const [
+                            (ThemeMode.system, '시스템'),
+                            (ThemeMode.light, '라이트'),
+                            (ThemeMode.dark, '다크'),
+                          ])
+                            Expanded(
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 3),
+                                child: Material(
+                                  color: ctrl.themeMode == mode ? scheme.primary.withValues(alpha: 0.16) : ext.quietChipFill,
+                                  shape: const StadiumBorder(),
+                                  clipBehavior: Clip.antiAlias,
+                                  child: InkWell(
+                                    onTap: () => ctrl.setThemeMode(mode),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(vertical: 9),
+                                      child: Text(
+                                        label,
+                                        textAlign: TextAlign.center,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: ctrl.themeMode == mode ? FontWeight.w700 : FontWeight.w500,
+                                          color: ctrl.themeMode == mode ? scheme.primary : ext.muted,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          for (final p in AccentPreset.values)
+                            GestureDetector(
+                              onTap: () => ctrl.setAccent(p),
+                              child: Column(
+                                children: [
+                                  AnimatedContainer(
+                                    duration: const Duration(milliseconds: 160),
+                                    width: 34,
+                                    height: 34,
+                                    decoration: BoxDecoration(
+                                      color: dark ? p.darkPrimary : p.lightPrimary,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color: ctrl.accent == p ? scheme.onSurface : Colors.transparent,
+                                        width: 2.2,
+                                      ),
+                                    ),
+                                    child: ctrl.accent == p
+                                        ? Icon(Icons.check_rounded, size: 17, color: dark ? p.onDarkPrimary : Colors.white)
+                                        : null,
+                                  ),
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    p.label.split(' ').last,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: ctrl.accent == p ? FontWeight.w700 : FontWeight.w400,
+                                      color: ctrl.accent == p ? scheme.onSurface : ext.faint,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      const Divider(),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Mist Glass 블러', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                        subtitle: Text('반투명 유리 효과 사용', style: TextStyle(fontSize: 12, color: ext.faint)),
+                        value: ctrl.glassBlur,
+                        onChanged: ctrl.setGlassBlur,
+                      ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('백그라운드 연결 유지 (FGS)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                        subtitle: Text('생성 중 Android App Freezer로 WebSocket이 멈추지 않게 보호', style: TextStyle(fontSize: 12, color: ext.faint)),
+                        value: ctrl.keepAliveDuringTurn,
+                        onChanged: ctrl.setKeepAliveDuringTurn,
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(foregroundColor: ext.err),
-                      icon: const Icon(Icons.logout_rounded, size: 17),
-                      label: const Text('연결 초기화'),
-                      onPressed: () async {
-                        Navigator.pop(context);
-                        await controller.disconnectAndReset();
-                      },
-                    ),
+                ),
+                const SizedBox(height: 18),
+
+                // ── Workspace & Broker Section ────────────────────────────
+                _sectionTitle(context, '워크스페이스 및 브로커'),
+                const SizedBox(height: 8),
+                GlassSurface(
+                  tier: GlassTier.card,
+                  borderRadius: BorderRadius.circular(18),
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: _cwdCtrl,
+                              style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                labelText: '기본 작업 디렉토리',
+                                filled: true,
+                                fillColor: ext.codeFill,
+                                border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            onPressed: () {
+                              ctrl.setDefaultCwd(_cwdCtrl.text);
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('기본 작업 디렉토리가 저장되었습니다')),
+                              );
+                            },
+                            child: const Text('적용'),
+                          ),
+                        ],
+                      ),
+                      if (creds != null) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                          'Termux Broker · ${creds.host}:${creds.port}',
+                          style: TextStyle(fontFamily: 'monospace', fontSize: 12, color: ext.faint),
+                        ),
+                      ],
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              icon: const Icon(Icons.key_rounded, size: 16),
+                              label: const Text('토큰 재발급'),
+                              onPressed: () async {
+                                await ctrl.rotateToken();
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(content: Text('브로커 토큰이 새로 발급되었습니다')),
+                                  );
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              icon: Icon(Icons.logout_rounded, size: 16, color: ext.err),
+                              label: Text('연결 해제', style: TextStyle(color: ext.err)),
+                              onPressed: () async {
+                                Navigator.pop(context);
+                                await ctrl.disconnectAndReset();
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
-        ),
+        );
+      },
+    );
+  }
+
+  Widget _sectionTitle(BuildContext context, String text) {
+    final ext = MistThemeExt.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(left: 4),
+      child: Text(
+        text,
+        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: ext.faint, letterSpacing: 0.2),
       ),
     );
   }

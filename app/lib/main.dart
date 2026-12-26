@@ -39,9 +39,7 @@ class _AgentBridgeAppState extends State<AgentBridgeApp> with WidgetsBindingObse
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _ctrl.onAppResumed();
-    }
+    _ctrl.onAppLifecycleChanged(state);
   }
 
   @override
