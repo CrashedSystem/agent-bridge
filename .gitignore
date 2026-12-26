@@ -8,6 +8,9 @@ app/android/local.properties
 app/android/app/debug/
 app/android/app/profile/
 app/android/app/release/
+app/android/key.properties
+*.jks
+*.keystore
 
 # Termux / runtime
 __pycache__/

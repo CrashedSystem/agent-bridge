@@ -41,9 +41,46 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+      - name: Prepare consistent Android release keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            KS_PATH="${RUNNER_TEMP}/agent-bridge-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            cat > app/android/key.properties <<EOF
+          storeFile=${KS_PATH}
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+            chmod 600 app/android/key.properties
+            echo "Release keystore prepared."
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "::error::ANDROID_KEYSTORE_B64 secret is required for tagged releases!"
+            exit 1
+          else
+            echo "No release keystore secret in this context (e.g. fork PR); falling back to debug signing."
+          fi
       - name: Build arm64-v8a release APK
         working-directory: app
         run: flutter build apk --release --target-platform android-arm64
+      - name: Verify APK signing certificate
+        run: |
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs app/build/app/outputs/flutter-apk/app-release.apk
+          else
+            keytool -printcert -jarfile app/build/app/outputs/flutter-apk/app-release.apk || true
+          fi
+      - name: Clean up temporary keystore files
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/agent-bridge-release.jks" app/android/key.properties
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
