@@ -283,8 +283,9 @@ export async function startBroker({
           return sendJson(res, 200, await adapter.deleteSession(sessionId));
         }
         if (sub === 'messages' && method === 'GET') {
+          const force = url.searchParams.get('refresh') === '1' || url.searchParams.get('force') === '1';
           if (typeof adapter.loadSession === 'function') {
-            await adapter.loadSession(sessionId).catch(() => {});
+            await adapter.loadSession(sessionId, { force }).catch(() => {});
           }
           const rec = store.upsertSession(engineId, sessionId);
           return sendJson(res, 200, store.snapshotOf(rec));

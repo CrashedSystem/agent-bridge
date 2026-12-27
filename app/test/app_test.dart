@@ -24,7 +24,7 @@ class _FakeBrokerClient extends BrokerClient {
   final List<(String engine, String sessionId, int afterSeq)> subscriptions = [];
 
   @override
-  Future<SessionSnapshot> getSessionMessages(String engine, String sessionId) =>
+  Future<SessionSnapshot> getSessionMessages(String engine, String sessionId, {bool refresh = false}) =>
       onGetSessionMessages(engine, sessionId);
 
   @override
@@ -448,5 +448,64 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     ctrl.dispose();
+  });
+
+  test('AppController settles dangling in_progress tools on turn.end, preserves tool titles, and separates paragraphs',
+      () {
+    final ctrl = AppController();
+    addTearDown(ctrl.dispose);
+    ctrl.activeEngineId = 'opencode';
+    ctrl.activeSessionId = 's_progress';
+
+    ctrl.applyEventForTest({'engine': 'opencode', 'sessionId': 's_progress', 'type': 'turn.start', 'data': {'turnId': 't1'}});
+    ctrl.applyEventForTest({'engine': 'opencode', 'sessionId': 's_progress', 'type': 'text.delta', 'data': {'text': 'Checking.'}});
+    ctrl.applyEventForTest({
+      'engine': 'opencode',
+      'sessionId': 's_progress',
+      'type': 'tool.call',
+      'data': {'callId': 'tc_1', 'name': 'bash', 'title': 'python3 run_tests.py', 'status': 'in_progress'},
+    });
+    ctrl.applyEventForTest({
+      'engine': 'opencode',
+      'sessionId': 's_progress',
+      'type': 'tool.update',
+      'data': {'callId': 'tc_1', 'title': 'Tool', 'output': 'ok', 'status': 'completed'},
+    });
+    ctrl.applyEventForTest({
+      'engine': 'opencode',
+      'sessionId': 's_progress',
+      'type': 'tool.call',
+      'data': {'callId': 'tc_2', 'name': 'bash', 'title': 'npm run build', 'status': 'in_progress'},
+    });
+    ctrl.applyEventForTest({'engine': 'opencode', 'sessionId': 's_progress', 'type': 'text.delta', 'data': {'text': 'Done.'}});
+    ctrl.applyEventForTest({'engine': 'opencode', 'sessionId': 's_progress', 'type': 'turn.end', 'data': {'status': 'done'}});
+
+    expect(ctrl.messages.length, 1);
+    final msg = ctrl.messages.single;
+    expect(msg.text, 'Checking.\n\nDone.');
+    expect(msg.tools[0].title, 'python3 run_tests.py');
+    expect(msg.tools[0].status, 'completed');
+    expect(msg.tools[1].title, 'npm run build');
+    expect(msg.tools[1].status, 'completed');
+    expect(ctrl.hasExternalRunningTool, isFalse);
+  });
+
+  test('AppController detects external running tool on non-streaming message', () {
+    final ctrl = AppController();
+    addTearDown(ctrl.dispose);
+    ctrl.activeEngineId = 'opencode';
+    ctrl.activeSessionId = 's_ext';
+    ctrl.messages = [
+      ChatMessage(
+        id: 'a1',
+        role: 'assistant',
+        text: 'Running in Termux...',
+        status: 'done',
+        tools: [ToolCallItem(callId: 't1', name: 'bash', title: 'pytest', status: 'in_progress')],
+        createdAt: 1,
+      ),
+    ];
+    expect(ctrl.isStreaming, isFalse);
+    expect(ctrl.hasExternalRunningTool, isTrue);
   });
 }

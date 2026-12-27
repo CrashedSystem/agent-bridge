@@ -338,6 +338,19 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ],
             ),
+            if (ctrl.activeSessionId != null) ...[
+              const SizedBox(height: 10),
+              _actionTile(
+                ctx,
+                icon: Icons.sync_rounded,
+                tint: scheme.primary,
+                label: '세션 최신 상태 동기화',
+                onTap: () {
+                  Navigator.pop(ctx);
+                  ctrl.refreshActiveSession();
+                },
+              ),
+            ],
             if (ctrl.latestDiff != null && ctrl.latestDiff!.isNotEmpty) ...[
               const SizedBox(height: 10),
               _actionTile(
@@ -512,7 +525,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: _floatingHeader(context, ctrl, activeEng, activeSess, hasConversation),
                 ),
 
-                // 5) Optional unobtrusive floating error pill below header
+                // 5) Optional unobtrusive floating error pill or external-sync pill below header
                 if (ctrl.bannerError != null)
                   Positioned(
                     top: headerHeight + 4,
@@ -543,6 +556,38 @@ class _ChatScreenState extends State<ChatScreen> {
                             child: const Text('엔진'),
                           ),
                         ],
+                      ),
+                    ),
+                  )
+                else if (ctrl.hasExternalRunningTool)
+                  Positioned(
+                    top: headerHeight + 4,
+                    left: 14,
+                    right: 14,
+                    child: Center(
+                      child: GlassSurface(
+                        tier: GlassTier.pill,
+                        stadium: true,
+                        onTap: ctrl.loadingSession ? null : ctrl.refreshActiveSession,
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (ctrl.loadingSession)
+                              SizedBox(
+                                width: 13,
+                                height: 13,
+                                child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                              )
+                            else
+                              Icon(Icons.sync_rounded, size: 15, color: scheme.primary),
+                            const SizedBox(width: 7),
+                            Text(
+                              ctrl.loadingSession ? '최신 상태 동기화 중...' : '진행 상태 동기화 · 탭하여 새로고침',
+                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: scheme.onSurface),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

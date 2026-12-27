@@ -415,18 +415,23 @@ export class CodexAdapter {
     return msgs;
   }
 
-  async loadSession(sessionId) {
+  async loadSession(sessionId, { force = false } = {}) {
     const existing = this.store.get(this.id, sessionId);
-    if (this._resumedThreads.has(sessionId) && existing && existing.messages.length > 0) {
+    if (existing?.busy) return;
+    if (!this._lastLoadedAt) this._lastLoadedAt = new Map();
+    const lastLoaded = this._lastLoadedAt.get(sessionId) || 0;
+    if (!force && this._resumedThreads.has(sessionId) && existing && existing.messages.length > 0 && Date.now() - lastLoaded < 1500) {
       return;
     }
     await this.ensureRunning();
     let thread = null;
-    try {
-      const res = await this.rpc.request('thread/resume', { threadId: sessionId }, { timeoutMs: 15_000 });
-      this._resumedThreads.add(sessionId);
-      thread = res?.thread || res;
-    } catch {}
+    if (!this._resumedThreads.has(sessionId)) {
+      try {
+        const res = await this.rpc.request('thread/resume', { threadId: sessionId }, { timeoutMs: 15_000 });
+        this._resumedThreads.add(sessionId);
+        thread = res?.thread || res;
+      } catch {}
+    }
     if (!thread?.turns || thread.turns.length === 0) {
       try {
         const r = await this.rpc.request(
@@ -439,11 +444,20 @@ export class CodexAdapter {
     }
     if (thread) {
       const msgs = this._parseCodexTurns(thread.turns);
-      this.store.hydrateMessages(this.id, sessionId, msgs, {
-        title: thread.name || thread.title || thread.preview || undefined,
-        cwd: thread.cwd || undefined,
-        model: thread.model || undefined,
-      });
+      if (msgs.length > 0) {
+        this.store.hydrateMessages(
+          this.id,
+          sessionId,
+          msgs,
+          {
+            title: thread.name || thread.title || thread.preview || undefined,
+            cwd: thread.cwd || undefined,
+            model: thread.model || undefined,
+          },
+          { force: true },
+        );
+      }
+      this._lastLoadedAt.set(sessionId, Date.now());
     }
   }
 

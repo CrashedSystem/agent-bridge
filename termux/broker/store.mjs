@@ -10,6 +10,7 @@ export class SessionStore extends EventEmitter {
     super();
     this.sessions = new Map(); // key = `${engine}:${sessionId}`
     this._globalSeq = 0;
+    this._needsParaBreak = new WeakSet();
   }
 
   keyOf(engine, sessionId) {
@@ -105,6 +106,7 @@ export class SessionStore extends EventEmitter {
   hydrateMessages(engine, sessionId, messages, metaPatch = {}, { force = false } = {}) {
     const rec = this.upsertSession(engine, sessionId, metaPatch);
     if (!Array.isArray(messages) || messages.length === 0) return rec;
+    if (rec.busy) return rec;
     if (!force && rec.messages.length > 0) return rec;
     rec.messages = messages.slice(-MAX_MESSAGES_PER_SESSION);
     if ((!rec.title || rec.title === 'New Chat' || rec.title === 'Codex Thread' || rec.title === 'DSH Session')) {
@@ -175,15 +177,27 @@ export class SessionStore extends EventEmitter {
       this.ensureAssistantMessage(rec, data.turnId);
     } else if (type === 'text.delta' && data.text) {
       const m = this.ensureAssistantMessage(rec, data.turnId);
+      if (this._needsParaBreak.has(m)) {
+        this._needsParaBreak.delete(m);
+        if (m.text && !m.text.endsWith('\n') && !data.text.startsWith('\n')) {
+          m.text += '\n\n';
+        }
+      }
       m.text += data.text;
     } else if (type === 'thinking.delta' && data.text) {
       const m = this.ensureAssistantMessage(rec, data.turnId);
       m.thinking += data.text;
     } else if (type === 'tool.call') {
       const m = this.ensureAssistantMessage(rec, data.turnId);
+      if (m.text && m.text.length > 0) this._needsParaBreak.add(m);
       const existing = m.tools.find((t) => t.callId === data.callId);
       if (existing) {
-        Object.assign(existing, data);
+        if (data.name) existing.name = data.name;
+        if (data.title && (data.title !== 'Tool' || !existing.title)) existing.title = data.title;
+        if (data.input) existing.input = data.input;
+        if (data.output) existing.output = data.output;
+        if (data.diff !== undefined && data.diff !== null) existing.diff = data.diff;
+        if (data.status) existing.status = data.status;
       } else {
         m.tools.push({
           callId: data.callId || `tool_${Date.now()}`,
@@ -197,6 +211,7 @@ export class SessionStore extends EventEmitter {
       }
     } else if (type === 'tool.update') {
       const m = this.ensureAssistantMessage(rec, data.turnId);
+      if (m.text && m.text.length > 0) this._needsParaBreak.add(m);
       let existing = m.tools.find((t) => t.callId === data.callId);
       if (!existing) {
         existing = {
@@ -210,11 +225,12 @@ export class SessionStore extends EventEmitter {
         };
         m.tools.push(existing);
       }
-      if (data.title) existing.title = data.title;
+      if (data.name) existing.name = data.name;
+      if (data.title && (data.title !== 'Tool' || !existing.title)) existing.title = data.title;
       if (data.input) existing.input = data.input;
       if (data.outputDelta) existing.output += data.outputDelta;
-      if (data.output !== undefined) existing.output = data.output;
-      if (data.diff !== undefined) existing.diff = data.diff;
+      if (data.output !== undefined && (data.output !== '' || !existing.output)) existing.output = data.output;
+      if (data.diff !== undefined && data.diff !== null) existing.diff = data.diff;
       if (data.status) existing.status = data.status;
     } else if (type === 'approval.request') {
       rec.pendingApprovals.set(data.approvalId, {
@@ -247,14 +263,25 @@ export class SessionStore extends EventEmitter {
     } else if (type === 'turn.end') {
       rec.busy = false;
       const last = rec.messages[rec.messages.length - 1];
-      if (last && last.role === 'assistant' && last.status === 'streaming') {
-        last.status = data.status || 'done';
-        if (data.error) last.error = data.error;
-        if (data.usage) {
-          last.usage = data.usage;
-          rec.usage = { ...(rec.usage || {}), ...data.usage };
+      if (last && last.role === 'assistant') {
+        this._needsParaBreak.delete(last);
+        const endStatus = data.status || 'done';
+        if (last.status === 'streaming') {
+          last.status = endStatus;
+          if (data.error) last.error = data.error;
+          if (data.usage) {
+            last.usage = data.usage;
+            rec.usage = { ...(rec.usage || {}), ...data.usage };
+          }
+          last.completedAt = Date.now();
         }
-        last.completedAt = Date.now();
+        const settledToolStatus =
+          endStatus === 'error' ? 'error' : endStatus === 'cancelled' ? 'cancelled' : 'completed';
+        for (const t of last.tools) {
+          if (t.status === 'running' || t.status === 'in_progress' || t.status === 'pending') {
+            t.status = settledToolStatus;
+          }
+        }
       }
     }
 

@@ -37,6 +37,10 @@ class AppController extends ChangeNotifier {
   bool _waitingRetry = false;
   bool _keepAliveActive = false;
   int _openSessionGen = 0;
+  Timer? _externalSyncTimer;
+  bool _externalSyncInFlight = false;
+  int _externalSyncUnchanged = 0;
+  final Set<String> _needsParaBreakMsgIds = {};
 
   // Domain state
   List<EngineInfo> engines = const [];
@@ -88,6 +92,13 @@ class AppController extends ChangeNotifier {
   }
 
   bool get isStreaming => messages.any((m) => m.isStreaming);
+
+  bool get hasExternalRunningTool {
+    if (isStreaming || messages.isEmpty) return false;
+    final last = messages.last;
+    if (last.isUser) return false;
+    return last.tools.any((t) => t.status == 'running' || t.status == 'in_progress' || t.status == 'pending');
+  }
 
   Future<void> init() async {
     await _loadPrefs();
@@ -224,6 +235,8 @@ class AppController extends ChangeNotifier {
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.inactive) {
       isInForeground = false;
+      _externalSyncTimer?.cancel();
+      _externalSyncTimer = null;
     }
   }
 
@@ -416,7 +429,7 @@ class AppController extends ChangeNotifier {
         activeEngineId = engines.first.id;
       }
       if (activeSessionId != null) {
-        await openSession(activeEngineId, activeSessionId!);
+        await openSession(activeEngineId, activeSessionId!, forceRefresh: true);
       }
       bannerError = null;
       _lastAutoRepairAt = null;
@@ -624,11 +637,26 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> openSession(String engineId, String sessionId) async {
+  Future<void> refreshActiveSession() async {
+    if (activeSessionId == null) {
+      await refreshAll();
+      return;
+    }
+    _externalSyncUnchanged = 0;
+    await openSession(activeEngineId, activeSessionId!, forceRefresh: true);
+  }
+
+  Future<void> openSession(String engineId, String sessionId, {bool forceRefresh = false}) async {
     final c = _client;
     if (c == null) return;
     final isSameSession = activeEngineId == engineId && activeSessionId == sessionId;
     final gen = ++_openSessionGen;
+    _externalSyncTimer?.cancel();
+    _externalSyncTimer = null;
+    if (!isSameSession) {
+      _externalSyncUnchanged = 0;
+      _needsParaBreakMsgIds.clear();
+    }
     activeEngineId = engineId;
     activeSessionId = sessionId;
     if (!isSameSession) {
@@ -643,7 +671,7 @@ class AppController extends ChangeNotifier {
     bannerError = null;
     notifyListeners();
     try {
-      final snap = await c.getSessionMessages(engineId, sessionId);
+      final snap = await c.getSessionMessages(engineId, sessionId, refresh: forceRefresh);
       if (gen != _openSessionGen) return;
       messages = List<ChatMessage>.from(snap.messages);
       slashCommands = snap.commands;
@@ -654,6 +682,7 @@ class AppController extends ChangeNotifier {
       _upsertSession(snap.session);
       c.trackSubscription(engineId, sessionId, afterSeq: snap.lastSeq);
       _syncKeepAlive();
+      _syncExternalProgressTimer();
       loadingSession = false;
       notifyListeners();
 
@@ -680,6 +709,61 @@ class AppController extends ChangeNotifier {
         loadingSession = false;
         notifyListeners();
       }
+    }
+  }
+
+  String _sessionSyncSig(List<ChatMessage> list) {
+    if (list.isEmpty) return '0';
+    final last = list.last;
+    final toolsSig = last.tools.map((t) => '${t.callId}:${t.status}:${t.output.length}').join(',');
+    return '${list.length}|${last.id}|${last.status}|${last.text.length}|$toolsSig';
+  }
+
+  void _syncExternalProgressTimer() {
+    _externalSyncTimer?.cancel();
+    _externalSyncTimer = null;
+    if (!isInForeground ||
+        bootPhase != BootPhase.ready ||
+        _client == null ||
+        activeSessionId == null ||
+        !hasExternalRunningTool ||
+        _externalSyncUnchanged >= 4) {
+      return;
+    }
+    _externalSyncTimer = Timer(const Duration(seconds: 3), _pollExternalProgress);
+  }
+
+  Future<void> _pollExternalProgress() async {
+    if (_externalSyncInFlight || !isInForeground || !hasExternalRunningTool) return;
+    final c = _client;
+    final sid = activeSessionId;
+    final eng = activeEngineId;
+    if (c == null || sid == null) return;
+    final gen = _openSessionGen;
+    final prevSig = _sessionSyncSig(messages);
+    _externalSyncInFlight = true;
+    try {
+      final snap = await c.getSessionMessages(eng, sid, refresh: true);
+      if (gen != _openSessionGen || activeEngineId != eng || activeSessionId != sid || isStreaming) return;
+      final nextSig = _sessionSyncSig(snap.messages);
+      if (nextSig != prevSig) {
+        _externalSyncUnchanged = 0;
+        messages = List<ChatMessage>.from(snap.messages);
+        slashCommands = snap.commands;
+        planItems = snap.plan;
+        pendingApprovals = List<ApprovalRequest>.from(snap.pendingApprovals);
+        latestDiff = snap.diff;
+        sessionUsage = snap.usage;
+        _upsertSession(snap.session);
+        notifyListeners();
+      } else {
+        _externalSyncUnchanged++;
+      }
+    } catch (_) {
+      _externalSyncUnchanged++;
+    } finally {
+      _externalSyncInFlight = false;
+      _syncExternalProgressTimer();
     }
   }
 
@@ -1043,7 +1127,16 @@ class AppController extends ChangeNotifier {
         break;
       case 'text.delta':
         final delta = data['text'] as String? ?? '';
-        if (delta.isNotEmpty) ensureAssistant().text += delta;
+        if (delta.isNotEmpty) {
+          final m = ensureAssistant();
+          if (_needsParaBreakMsgIds.remove(m.id) &&
+              m.text.isNotEmpty &&
+              !m.text.endsWith('\n') &&
+              !delta.startsWith('\n')) {
+            m.text += '\n\n';
+          }
+          m.text += delta;
+        }
         break;
       case 'thinking.delta':
         final delta = data['text'] as String? ?? '';
@@ -1051,16 +1144,24 @@ class AppController extends ChangeNotifier {
         break;
       case 'tool.call':
         final m = ensureAssistant();
+        if (m.text.isNotEmpty) _needsParaBreakMsgIds.add(m.id);
         final item = ToolCallItem.fromJson(data);
         final idx = m.tools.indexWhere((t) => t.callId == item.callId);
         if (idx >= 0) {
-          m.tools[idx] = item;
+          final cur = m.tools[idx];
+          if (item.name.isNotEmpty) cur.name = item.name;
+          if (item.title.isNotEmpty && (item.title != 'Tool' || cur.title.isEmpty)) cur.title = item.title;
+          if (item.input.isNotEmpty) cur.input = item.input;
+          if (item.output.isNotEmpty) cur.output = item.output;
+          if (item.diff != null && item.diff!.isNotEmpty) cur.diff = item.diff;
+          if (item.status.isNotEmpty) cur.status = item.status;
         } else {
           m.tools.add(item);
         }
         break;
       case 'tool.update':
         final m = ensureAssistant();
+        if (m.text.isNotEmpty) _needsParaBreakMsgIds.add(m.id);
         final cid = '${data['callId'] ?? ''}';
         var idx = m.tools.indexWhere((t) => t.callId == cid);
         if (idx < 0) {
@@ -1068,11 +1169,15 @@ class AppController extends ChangeNotifier {
           idx = m.tools.length - 1;
         }
         final t = m.tools[idx];
-        if (data['title'] is String) t.title = data['title'] as String;
+        final nextTitle = data['title'] is String ? (data['title'] as String).trim() : '';
+        if (nextTitle.isNotEmpty && (nextTitle != 'Tool' || t.title.isEmpty)) t.title = nextTitle;
+        if (data['input'] is String && (data['input'] as String).isNotEmpty) t.input = data['input'] as String;
         if (data['outputDelta'] is String) t.output += data['outputDelta'] as String;
-        if (data['output'] is String) t.output = data['output'] as String;
-        if (data['diff'] is String) t.diff = data['diff'] as String;
-        if (data['status'] is String) t.status = data['status'] as String;
+        if (data['output'] is String && ((data['output'] as String).isNotEmpty || t.output.isEmpty)) {
+          t.output = data['output'] as String;
+        }
+        if (data['diff'] is String && (data['diff'] as String).isNotEmpty) t.diff = data['diff'] as String;
+        if (data['status'] is String && (data['status'] as String).isNotEmpty) t.status = data['status'] as String;
         break;
       case 'approval.request':
         final req = ApprovalRequest.fromJson({...data, 'engine': eng, 'sessionId': sid});
@@ -1105,10 +1210,22 @@ class AppController extends ChangeNotifier {
         latestDiff = data['diff'] as String?;
         break;
       case 'turn.end':
-        if (messages.isNotEmpty && !messages.last.isUser && messages.last.isStreaming) {
-          messages.last.status = '${data['status'] ?? 'done'}';
-          messages.last.error = data['error'] as String?;
-          messages.last.completedAt = DateTime.now().millisecondsSinceEpoch;
+        if (messages.isNotEmpty && !messages.last.isUser) {
+          final last = messages.last;
+          _needsParaBreakMsgIds.remove(last.id);
+          final endStatus = '${data['status'] ?? 'done'}';
+          if (last.isStreaming) {
+            last.status = endStatus;
+            last.error = data['error'] as String?;
+            last.completedAt = DateTime.now().millisecondsSinceEpoch;
+          }
+          final settledToolStatus =
+              endStatus == 'error' ? 'error' : endStatus == 'cancelled' ? 'cancelled' : 'completed';
+          for (final t in last.tools) {
+            if (t.status == 'running' || t.status == 'in_progress' || t.status == 'pending') {
+              t.status = settledToolStatus;
+            }
+          }
         }
         if (data['usage'] is Map) {
           sessionUsage = UsageStats.fromJson((data['usage'] as Map).cast<String, Object?>());
@@ -1116,8 +1233,12 @@ class AppController extends ChangeNotifier {
         break;
     }
     _syncKeepAlive();
+    _syncExternalProgressTimer();
     notifyListeners();
   }
+
+  @visibleForTesting
+  void applyEventForTest(Map<String, Object?> ev) => _applyEvent(ev);
 
   void _syncKeepAlive({bool forceActive = false}) {
     final shouldKeep = keepAliveDuringTurn && (forceActive || isStreaming || pendingApprovals.isNotEmpty);
@@ -1136,6 +1257,7 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _externalSyncTimer?.cancel();
     _streamSub?.cancel();
     _wsSub?.cancel();
     _client?.dispose();

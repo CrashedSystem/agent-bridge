@@ -260,10 +260,11 @@ class BrokerClient {
     return SessionSummary.fromJson((res['session'] as Map).cast<String, Object?>());
   }
 
-  Future<SessionSnapshot> getSessionMessages(String engine, String sessionId) async {
+  Future<SessionSnapshot> getSessionMessages(String engine, String sessionId, {bool refresh = false}) async {
     final res = await _request(
       'GET',
       '/v1/sessions/$engine/${Uri.encodeComponent(sessionId)}/messages',
+      query: refresh ? const {'refresh': '1'} : null,
       timeout: const Duration(seconds: 45),
     );
     final snap = SessionSnapshot.fromJson(res);

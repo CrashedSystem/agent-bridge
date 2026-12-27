@@ -79,6 +79,31 @@ function sessionModelsFromResult(res) {
   return null;
 }
 
+function extractRawOutput(raw) {
+  if (!raw) return '';
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'object') {
+    if (typeof raw.output === 'string') return raw.output;
+    if (typeof raw.stdout === 'string') return raw.stdout;
+    if (typeof raw.text === 'string') return raw.text;
+  }
+  return '';
+}
+
+function deriveToolTitle(update) {
+  const rawTitle = typeof update?.title === 'string' ? update.title.trim() : '';
+  if (rawTitle && rawTitle.toLowerCase() !== 'tool') return rawTitle;
+  const ri = update?.rawInput;
+  if (ri && typeof ri === 'object') {
+    if (typeof ri.command === 'string' && ri.command.trim()) return ri.command.trim();
+    if (typeof ri.description === 'string' && ri.description.trim()) return ri.description.trim();
+    if (typeof ri.filePath === 'string' && ri.filePath.trim()) return ri.filePath.trim();
+    if (typeof ri.path === 'string' && ri.path.trim()) return ri.path.trim();
+    if (typeof ri.pattern === 'string' && ri.pattern.trim()) return ri.pattern.trim();
+  }
+  return rawTitle || (typeof update?.kind === 'string' && update.kind.trim() ? update.kind.trim() : 'Tool');
+}
+
 export class OpenCodeAdapter {
   constructor({ store, log }) {
     this.id = 'opencode';
@@ -97,7 +122,11 @@ export class OpenCodeAdapter {
     this.defaultCwd = process.env.AGENT_BRIDGE_CWD || process.env.HOME || '/';
     this._approvals = new Map();
     this._loadedSessions = new Set();
+    this._lastLoadedAt = new Map();
+    this._loadingPromises = new Map();
     this._replayBuffers = new Map(); // sessionId -> ChatMessage[] during session/load
+    this._replayNeedsBreak = new WeakSet();
+    this._replayTextAfterToolCount = new WeakMap();
     this._lastCliScanAt = 0;
   }
 
@@ -170,6 +199,8 @@ export class OpenCodeAdapter {
         this._stopping = false;
         this._rejectAllApprovals();
         this._loadedSessions.clear();
+        this._lastLoadedAt.clear();
+        this._loadingPromises.clear();
         this._replayBuffers.clear();
         this._approvals.clear();
         this.store.emit('engine', this.info());
@@ -233,6 +264,8 @@ export class OpenCodeAdapter {
     this._stopping = true;
     this._rejectAllApprovals();
     this._loadedSessions.clear();
+    this._lastLoadedAt.clear();
+    this._loadingPromises.clear();
     this._replayBuffers.clear();
     this._approvals.clear();
     if (this.child) {
@@ -278,6 +311,7 @@ export class OpenCodeAdapter {
     });
     const sessionId = res?.sessionId || `oc_${crypto.randomUUID()}`;
     this._loadedSessions.add(sessionId);
+    this._lastLoadedAt.set(sessionId, Date.now());
     const sessionModels = sessionModelsFromResult(res);
     if (sessionModels && sessionModels.models.length > 0) {
       this.models = sessionModels.models;
@@ -373,29 +407,66 @@ export class OpenCodeAdapter {
     } catch {}
   }
 
-  async loadSession(sessionId) {
+  async loadSession(sessionId, { force = false } = {}) {
     const existing = this.store.get(this.id, sessionId);
-    if (this._loadedSessions.has(sessionId) && existing && existing.messages.length > 0) {
+    if (existing?.busy) {
+      return;
+    }
+    const lastLoaded = this._lastLoadedAt.get(sessionId) || 0;
+    if (!force && this._loadedSessions.has(sessionId) && existing && existing.messages.length > 0 && Date.now() - lastLoaded < 1500) {
       return;
     }
 
+    if (this._loadingPromises.has(sessionId)) {
+      return this._loadingPromises.get(sessionId);
+    }
+
+    const p = this._doLoadSession(sessionId, existing, { force }).finally(() => {
+      if (this._loadingPromises.get(sessionId) === p) {
+        this._loadingPromises.delete(sessionId);
+      }
+    });
+    this._loadingPromises.set(sessionId, p);
+    return p;
+  }
+
+  async _doLoadSession(sessionId, existing, { force = false } = {}) {
     // Attempt ACP session/load (replays conversation as session/update notifications)
     if (this.status === 'running' && this.rpc) {
-      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd, { force });
     } else if (this.id === 'opencode' && !process.env.AGENT_BRIDGE_OPENCODE_CMD) {
       // If stopped, try CLI export first so opening history is instant without waiting for boot
-      const hydrated = await this._loadViaCliExport(sessionId);
+      const hydrated = await this._loadViaCliExport(sessionId, { force: true });
       if (!hydrated) {
         await this.ensureRunning();
-        await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+        await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd, { force });
       }
     } else {
       await this.ensureRunning();
-      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
+      await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd, { force });
     }
   }
 
-  async _loadViaAcp(sessionId, cwd) {
+  _settleReplayTools(buf) {
+    for (let i = 0; i < buf.length; i++) {
+      const m = buf[i];
+      if (!m || m.role !== 'assistant' || !Array.isArray(m.tools) || m.tools.length === 0) continue;
+      const isLastMsg = i === buf.length - 1;
+      const textAfterCount = this._replayTextAfterToolCount?.get(m) || 0;
+      for (let j = 0; j < m.tools.length; j++) {
+        const t = m.tools[j];
+        if (t.status !== 'running' && t.status !== 'in_progress' && t.status !== 'pending') continue;
+        const isLastToolOfLastMsg = isLastMsg && j === m.tools.length - 1;
+        // Any historical tool in earlier messages, any tool followed by a later tool,
+        // or a final tool followed by assistant prose is definitely already finished.
+        if (!isLastToolOfLastMsg || textAfterCount >= m.tools.length) {
+          t.status = 'completed';
+        }
+      }
+    }
+  }
+
+  async _loadViaAcp(sessionId, cwd, { force = false } = {}) {
     const buf = [];
     this._replayBuffers.set(sessionId, buf);
     try {
@@ -411,21 +482,29 @@ export class OpenCodeAdapter {
         this.store.emit('engine', this.info());
       }
       if (buf.length > 0) {
-        this.store.hydrateMessages(this.id, sessionId, buf, {
-          model: sessionModels?.currentModelId || undefined,
-        });
+        this._settleReplayTools(buf);
+        this.store.hydrateMessages(
+          this.id,
+          sessionId,
+          buf,
+          { model: sessionModels?.currentModelId || undefined },
+          { force: true },
+        );
+        this._lastLoadedAt.set(sessionId, Date.now());
+      } else if (force && this.id === 'opencode' && !process.env.AGENT_BRIDGE_OPENCODE_CMD) {
+        await this._loadViaCliExport(sessionId, { force: true }).catch(() => {});
       }
     } catch (err) {
       this.log(`session/load ${sessionId} skipped: ${err.message}`);
       if (this.id === 'opencode' && !process.env.AGENT_BRIDGE_OPENCODE_CMD) {
-        await this._loadViaCliExport(sessionId).catch(() => {});
+        await this._loadViaCliExport(sessionId, { force: true }).catch(() => {});
       }
     } finally {
       this._replayBuffers.delete(sessionId);
     }
   }
 
-  async _loadViaCliExport(sessionId) {
+  async _loadViaCliExport(sessionId, { force = true } = {}) {
     if (this.id !== 'opencode' || process.env.AGENT_BRIDGE_OPENCODE_CMD) return false;
     try {
       const { stdout } = await execFileAsync('opencode', ['export', sessionId], {
@@ -436,7 +515,8 @@ export class OpenCodeAdapter {
       const data = JSON.parse(stdout.trim() || '{}');
       const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
       const msgs = [];
-      for (const m of rawMsgs) {
+      for (let mi = 0; mi < rawMsgs.length; mi++) {
+        const m = rawMsgs[mi];
         const info = m.info || m;
         const role = info.role === 'user' ? 'user' : 'assistant';
         const parts = Array.isArray(m.parts) ? m.parts : [];
@@ -444,17 +524,32 @@ export class OpenCodeAdapter {
         let thinking = '';
         const tools = [];
         for (const p of parts) {
-          if (p.type === 'text' && p.text) text += (text ? '\n' : '') + p.text;
+          if (p.type === 'text' && p.text) text += (text ? '\n\n' : '') + p.text;
           else if (p.type === 'reasoning' && p.text) thinking += p.text;
           else if (p.type === 'tool') {
+            const rawStatus = p.state?.status;
+            const title =
+              p.state?.title ||
+              p.state?.input?.command ||
+              p.state?.input?.description ||
+              p.state?.input?.filePath ||
+              p.state?.input?.path ||
+              p.tool ||
+              'Tool';
             tools.push({
               callId: p.callID || p.id || `tc_${tools.length}`,
               name: p.tool || 'tool',
-              title: p.state?.title || p.tool || 'Tool',
+              title,
               input: p.state?.input ? JSON.stringify(p.state.input, null, 2) : '',
               output: typeof p.state?.output === 'string' ? p.state.output : '',
               diff: null,
-              status: p.state?.status === 'error' ? 'error' : 'completed',
+              status:
+                rawStatus === 'error' || rawStatus === 'failed'
+                  ? 'error'
+                  : (rawStatus === 'running' || rawStatus === 'pending' || rawStatus === 'in_progress') &&
+                      mi === rawMsgs.length - 1
+                    ? 'in_progress'
+                    : 'completed',
             });
           }
         }
@@ -472,10 +567,17 @@ export class OpenCodeAdapter {
         }
       }
       if (msgs.length > 0) {
-        this.store.hydrateMessages(this.id, sessionId, msgs, {
-          title: data.info?.title || undefined,
-          cwd: data.info?.directory || undefined,
-        });
+        this.store.hydrateMessages(
+          this.id,
+          sessionId,
+          msgs,
+          {
+            title: data.info?.title || undefined,
+            cwd: data.info?.directory || undefined,
+          },
+          { force },
+        );
+        this._lastLoadedAt.set(sessionId, Date.now());
         return true;
       }
     } catch {}
@@ -510,6 +612,7 @@ export class OpenCodeAdapter {
 
   async deleteSession(sessionId) {
     this._loadedSessions.delete(sessionId);
+    this._lastLoadedAt.delete(sessionId);
     this.store.delete(this.id, sessionId);
     return { deleted: true };
   }
@@ -521,6 +624,7 @@ export class OpenCodeAdapter {
       const res = await this.rpc.request('session/fork', { sessionId, cwd: orig?.cwd || this.defaultCwd });
       const newId = res?.sessionId || `oc_${crypto.randomUUID()}`;
       this._loadedSessions.add(newId);
+      this._lastLoadedAt.set(newId, Date.now());
       const rec = this.store.upsertSession(this.id, newId, {
         title: `${orig?.title || 'Chat'} (fork)`,
         cwd: orig?.cwd || this.defaultCwd,
@@ -565,6 +669,7 @@ export class OpenCodeAdapter {
     this.rpc
       .request('session/prompt', { sessionId, prompt: promptBlocks }, { timeoutMs: 0 })
       .then((res) => {
+        this._lastLoadedAt.set(sessionId, Date.now());
         const stopReason = res?.stopReason || 'end_turn';
         this.store.emitEvent(this.id, sessionId, 'turn.end', {
           turnId,
@@ -574,6 +679,7 @@ export class OpenCodeAdapter {
         });
       })
       .catch((err) => {
+        this._lastLoadedAt.set(sessionId, Date.now());
         this.store.emitEvent(this.id, sessionId, 'turn.end', {
           turnId,
           status: 'error',
@@ -620,27 +726,70 @@ export class OpenCodeAdapter {
   }
 
   _appendReplay(buf, role, patch) {
+    if (!this._replayTextAfterToolCount) this._replayTextAfterToolCount = new WeakMap();
     const last = buf[buf.length - 1];
     if (last && last.role === role) {
-      if (patch.text) last.text += patch.text;
+      if (patch.text) {
+        if (this._replayNeedsBreak.has(last)) {
+          this._replayNeedsBreak.delete(last);
+          if (last.text && !last.text.endsWith('\n') && !patch.text.startsWith('\n')) {
+            last.text += '\n\n';
+          }
+        }
+        last.text += patch.text;
+        if (last.tools.length > 0) {
+          this._replayTextAfterToolCount.set(last, last.tools.length);
+        }
+      }
       if (patch.thinking) last.thinking += patch.thinking;
       if (patch.tool) {
+        if (last.text && last.text.length > 0) this._replayNeedsBreak.add(last);
         const idx = last.tools.findIndex((t) => t.callId === patch.tool.callId);
-        if (idx >= 0) Object.assign(last.tools[idx], patch.tool);
-        else last.tools.push(patch.tool);
+        if (idx >= 0) {
+          const cur = last.tools[idx];
+          if (patch.tool.name) cur.name = patch.tool.name;
+          if (patch.tool.title && (patch.tool.title !== 'Tool' || !cur.title)) cur.title = patch.tool.title;
+          if (patch.tool.input) cur.input = patch.tool.input;
+          if (patch.tool.output) cur.output = patch.tool.output;
+          if (patch.tool.diff) cur.diff = patch.tool.diff;
+          if (patch.tool.status) cur.status = patch.tool.status;
+        } else {
+          last.tools.push({
+            callId: patch.tool.callId || `tc_${Date.now()}`,
+            name: patch.tool.name || 'tool',
+            title: patch.tool.title || patch.tool.name || 'Tool',
+            input: patch.tool.input || '',
+            output: patch.tool.output || '',
+            diff: patch.tool.diff ?? null,
+            status: patch.tool.status || 'completed',
+          });
+        }
       }
       return;
     }
-    buf.push({
+    const created = {
       id: `oc_r_${buf.length}_${Date.now()}`,
       role,
       text: patch.text || '',
       thinking: patch.thinking || '',
-      tools: patch.tool ? [patch.tool] : [],
+      tools: patch.tool
+        ? [
+            {
+              callId: patch.tool.callId || `tc_${Date.now()}`,
+              name: patch.tool.name || 'tool',
+              title: patch.tool.title || patch.tool.name || 'Tool',
+              input: patch.tool.input || '',
+              output: patch.tool.output || '',
+              diff: patch.tool.diff ?? null,
+              status: patch.tool.status || 'completed',
+            },
+          ]
+        : [],
       attachments: [],
       status: 'done',
       createdAt: Date.now(),
-    });
+    };
+    buf.push(created);
   }
 
   _onNotification(method, params) {
@@ -672,9 +821,9 @@ export class OpenCodeAdapter {
             tool: {
               callId: update.toolCallId || `tc_${Date.now()}`,
               name: update.kind || update.title || 'tool',
-              title: update.title || update.kind || 'Tool',
+              title: deriveToolTitle(update),
               input: update.rawInput ? JSON.stringify(update.rawInput, null, 2) : '',
-              output: extractText(update.content),
+              output: extractText(update.content) || extractRawOutput(update.rawOutput),
               diff: extractDiff(update),
               status: update.status || 'completed',
             },
@@ -682,15 +831,19 @@ export class OpenCodeAdapter {
           return;
         }
         case 'tool_call_update': {
-          this._appendReplay(replayBuf, 'assistant', {
-            tool: {
-              callId: update.toolCallId || `tc_${Date.now()}`,
-              title: update.title || 'Tool',
-              output: update.content ? extractText(update.content) : '',
-              diff: extractDiff(update),
-              status: update.status || 'completed',
-            },
-          });
+          const toolPatch = {
+            callId: update.toolCallId || `tc_${Date.now()}`,
+            status: update.status || 'completed',
+          };
+          if (update.kind) toolPatch.name = update.kind;
+          const derivedTitle = typeof update.title === 'string' && update.title.trim() ? update.title.trim() : null;
+          if (derivedTitle) toolPatch.title = derivedTitle;
+          if (update.rawInput) toolPatch.input = JSON.stringify(update.rawInput, null, 2);
+          const out = extractText(update.content) || extractRawOutput(update.rawOutput);
+          if (out) toolPatch.output = out;
+          const diff = extractDiff(update);
+          if (diff) toolPatch.diff = diff;
+          this._appendReplay(replayBuf, 'assistant', { tool: toolPatch });
           return;
         }
         default:
@@ -715,9 +868,9 @@ export class OpenCodeAdapter {
         this.store.emitEvent(this.id, sessionId, 'tool.call', {
           callId,
           name: update.kind || update.title || 'tool',
-          title: update.title || update.kind || 'Tool',
+          title: deriveToolTitle(update),
           input: update.rawInput ? JSON.stringify(update.rawInput, null, 2) : '',
-          output: extractText(update.content),
+          output: extractText(update.content) || extractRawOutput(update.rawOutput),
           diff,
           status: update.status || 'running',
         });
@@ -727,10 +880,12 @@ export class OpenCodeAdapter {
       case 'tool_call_update': {
         const callId = update.toolCallId;
         const diff = extractDiff(update);
+        const out = extractText(update.content) || extractRawOutput(update.rawOutput);
         this.store.emitEvent(this.id, sessionId, 'tool.update', {
           callId,
-          title: update.title,
-          output: update.content ? extractText(update.content) : undefined,
+          title: typeof update.title === 'string' && update.title.trim() ? update.title.trim() : undefined,
+          input: update.rawInput ? JSON.stringify(update.rawInput, null, 2) : undefined,
+          output: out || undefined,
           diff: diff ?? undefined,
           status: update.status || 'completed',
         });

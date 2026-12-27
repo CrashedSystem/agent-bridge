@@ -108,6 +108,65 @@ rl.on('line', (line) => {
         method: 'session/update',
         params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Previous OpenCode answer' } } },
       });
+    } else if (sid === 'oc_progress_1') {
+      globalThis.__ocProgressLoads = (globalThis.__ocProgressLoads || 0) + 1;
+      const loadCount = globalThis.__ocProgressLoads;
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Run build script' } } },
+      });
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Step 1.' } } },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'tc_a', kind: 'bash', title: 'npm run lint', status: 'in_progress' },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc_a',
+            status: 'completed',
+            content: [{ type: 'text', text: 'lint ok' }],
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Step 2.' } } },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: 'tool_call', toolCallId: 'tc_b', kind: 'bash', title: 'python3 test.py', status: 'in_progress' },
+        },
+      });
+      if (loadCount >= 2) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'tc_b',
+              status: 'completed',
+              content: [{ type: 'text', text: 'pytest passed' }],
+            },
+          },
+        });
+        send({
+          method: 'session/update',
+          params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All tests passed!' } } },
+        });
+      }
     }
     send({
       id: msg.id,

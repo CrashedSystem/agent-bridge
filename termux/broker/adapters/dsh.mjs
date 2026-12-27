@@ -917,9 +917,12 @@ export class DshAdapter {
     return msgs;
   }
 
-  async loadSession(sessionId) {
+  async loadSession(sessionId, { force = false } = {}) {
     const existing = this.store.get(this.id, sessionId);
-    if (this._loadedSessions.has(sessionId) && existing && existing.messages.length > 0) {
+    if (existing?.busy) return;
+    if (!this._lastLoadedAt) this._lastLoadedAt = new Map();
+    const lastLoaded = this._lastLoadedAt.get(sessionId) || 0;
+    if (!force && this._loadedSessions.has(sessionId) && existing && existing.messages.length > 0 && Date.now() - lastLoaded < 1500) {
       return;
     }
 
@@ -941,9 +944,14 @@ export class DshAdapter {
         const msgs = this._parseDshEvents(events);
         if (msgs.length > 0) {
           this._loadedSessions.add(sessionId);
-          this.store.hydrateMessages(this.id, sessionId, msgs, {
-            title: proj?.values?.title || undefined,
-          });
+          this._lastLoadedAt.set(sessionId, Date.now());
+          this.store.hydrateMessages(
+            this.id,
+            sessionId,
+            msgs,
+            { title: proj?.values?.title || undefined },
+            { force: true },
+          );
           return;
         }
       } catch {}
@@ -968,7 +976,8 @@ export class DshAdapter {
       const msgs = this._parseDshEvents(events);
       if (msgs.length > 0) {
         this._loadedSessions.add(sessionId);
-        this.store.hydrateMessages(this.id, sessionId, msgs, { title: title || undefined });
+        this._lastLoadedAt.set(sessionId, Date.now());
+        this.store.hydrateMessages(this.id, sessionId, msgs, { title: title || undefined }, { force: true });
       }
     }
   }

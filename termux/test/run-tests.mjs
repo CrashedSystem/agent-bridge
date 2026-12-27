@@ -556,7 +556,49 @@ async function run() {
       console.log('PASS 9. Custom ACP agent isolation (does NOT pick up OpenCode local sessions)');
     }
 
-    console.log('\nALL 9 EXPANDED TERMUX TESTS PASSED!');
+    // 10. OpenCode replay title preservation, paragraph separation, refresh from stale in_progress, and turn.end settling
+    {
+      const snap1 = await reqJson(port, 'GET', '/v1/sessions/opencode/oc_progress_1/messages', { token });
+      assert.equal(snap1.status, 200);
+      assert.equal(snap1.json.messages.length, 2);
+      const asst1 = snap1.json.messages[1];
+      assert.equal(asst1.tools.length, 2);
+      assert.equal(asst1.tools[0].title, 'npm run lint', 'tool_call_update without title must NOT overwrite title with "Tool"');
+      assert.equal(asst1.tools[0].status, 'completed');
+      assert.equal(asst1.tools[0].output, 'lint ok');
+      assert.equal(asst1.tools[1].title, 'python3 test.py');
+      assert.equal(asst1.tools[1].status, 'in_progress');
+      assert.equal(asst1.text, 'Step 1.\n\nStep 2.', 'Text across tool boundaries must separate paragraphs');
+
+      // Re-fetching with ?refresh=1 must overwrite stale cached snapshot with completed progress
+      const snap2 = await reqJson(port, 'GET', '/v1/sessions/opencode/oc_progress_1/messages?refresh=1', { token });
+      assert.equal(snap2.status, 200);
+      const asst2 = snap2.json.messages[1];
+      assert.equal(asst2.tools[1].title, 'python3 test.py', 'tool_call_update must preserve tool title on refresh');
+      assert.equal(asst2.tools[1].status, 'completed', 'Refresh must update tool status from in_progress to completed');
+      assert.equal(asst2.tools[1].output, 'pytest passed');
+      assert.equal(asst2.text, 'Step 1.\n\nStep 2.\n\nAll tests passed!');
+
+      // SessionStore turn.end must settle dangling running/in_progress tools automatically
+      const sStore = new SessionStore();
+      sStore.emitEvent('opencode', 's_settle', 'turn.start', { turnId: 't1' });
+      sStore.emitEvent('opencode', 's_settle', 'text.delta', { turnId: 't1', text: 'Checking.' });
+      sStore.emitEvent('opencode', 's_settle', 'tool.call', {
+        turnId: 't1',
+        callId: 'c1',
+        name: 'bash',
+        title: 'ls -la',
+        status: 'in_progress',
+      });
+      sStore.emitEvent('opencode', 's_settle', 'text.delta', { turnId: 't1', text: 'Finished.' });
+      sStore.emitEvent('opencode', 's_settle', 'turn.end', { turnId: 't1', status: 'done' });
+      const settledRec = sStore.get('opencode', 's_settle');
+      assert.equal(settledRec.messages[0].text, 'Checking.\n\nFinished.');
+      assert.equal(settledRec.messages[0].tools[0].status, 'completed');
+      console.log('PASS 10. OpenCode replay titles, paragraph breaks, force refresh, and turn.end tool settling');
+    }
+
+    console.log('\nALL 10 EXPANDED TERMUX TESTS PASSED!');
   } finally {
     await broker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
