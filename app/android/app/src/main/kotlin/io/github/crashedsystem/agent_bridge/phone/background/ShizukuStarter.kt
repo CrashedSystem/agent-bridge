@@ -248,6 +248,13 @@ class ShizukuStarter(private val appContext: Context) {
         val latch = CountDownLatch(1)
         val boundRef = AtomicReference<IPrivilegedDisplay?>(null)
         val isDebuggable = (appContext.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        val appVersionCode = try {
+            @Suppress("DEPRECATION")
+            val pi = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode.toInt() else pi.versionCode
+        } catch (_: Throwable) {
+            Proto.VERSION
+        }
 
         val args = Shizuku.UserServiceArgs(
             ComponentName(appContext.packageName, PrivilegedDisplayService::class.java.name),
@@ -255,7 +262,7 @@ class ShizukuStarter(private val appContext: Context) {
             .daemon(false)
             .processNameSuffix(PROCESS_SUFFIX)
             .debuggable(isDebuggable)
-            .version(Proto.VERSION)
+            .version(appVersionCode)
 
         val conn = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {

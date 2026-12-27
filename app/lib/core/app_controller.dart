@@ -117,6 +117,10 @@ class AppController extends ChangeNotifier {
         pendingPhoneApprovals.removeWhere((p) => p.approvalId == approvalId);
         notifyListeners();
       },
+      onStatusChanged: (status) {
+        phoneStatus = status;
+        notifyListeners();
+      },
     );
     termuxInstalled = await platform.isTermuxInstalled();
     notificationPermissionGranted = await platform.hasNotificationPermission();
@@ -318,6 +322,7 @@ class AppController extends ChangeNotifier {
   Future<void> onAppResumed() async {
     isInForeground = true;
     notificationPermissionGranted = await platform.hasNotificationPermission();
+    unawaited(refreshPhoneStatus());
     await platform.cancelAlertNotifications();
 
     if (_leftApp) {

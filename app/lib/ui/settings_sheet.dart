@@ -23,6 +23,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
   void initState() {
     super.initState();
     _cwdCtrl = TextEditingController(text: widget.controller.defaultCwd);
+    widget.controller.refreshPhoneStatus();
   }
 
   @override
@@ -429,6 +430,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
           spacing: 8,
           runSpacing: 8,
           children: [
+            if (st != null && st.shizukuInstalled && !st.binderAlive)
+              FilledButton.icon(
+                icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                label: const Text('Shizuku 앱 열기'),
+                onPressed: ctrl.phoneActionBusy ? null : () => ctrl.platform.openShizukuApp(),
+              ),
             if (st != null && st.binderAlive && !st.permissionGranted)
               FilledButton.icon(
                 icon: const Icon(Icons.verified_user_outlined, size: 16),

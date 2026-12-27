@@ -37,11 +37,12 @@ class PrivilegedDisplayService : IPrivilegedDisplay.Stub {
      */
     @Keep
     constructor() {
-        this.appUid = resolveAppUid(null)
+        val ctx = resolveFallbackContext()
+        this.appUid = resolveAppUid(ctx)
         this.callerUidProvider = { Binder.getCallingUid() }
         this.myUidProvider = { Process.myUid() }
         this.exitHandler = { code -> exitProcess(code) }
-        this.handler = null
+        this.handler = ctx?.let { createDefaultHandler(it) }
     }
 
     /**
@@ -188,16 +189,29 @@ class PrivilegedDisplayService : IPrivilegedDisplay.Stub {
         }
     }
 
+    private fun resolveFallbackContext(): Context? {
+        return try {
+            val at = Class.forName("android.app.ActivityThread")
+            val cur = at.getMethod("currentApplication").invoke(null) as? Context
+            if (cur != null) return cur
+            val sysAt = at.getMethod("systemMain").invoke(null)
+            val sysCtx = at.getMethod("getSystemContext").invoke(sysAt) as? Context
+            sysCtx?.createPackageContext(Proto.APP_PACKAGE, Context.CONTEXT_IGNORE_SECURITY) ?: sysCtx
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun resolveAppUid(context: Context?): Int {
         if (context != null) {
+            val direct = context.applicationInfo?.uid ?: -1
+            if (direct >= 0 && direct != Process.SHELL_UID && direct != 0) {
+                return direct
+            }
             try {
                 val ai = context.packageManager.getApplicationInfo(Proto.APP_PACKAGE, 0)
                 if (ai.uid >= 0) return ai.uid
             } catch (_: Throwable) {
-            }
-            val direct = context.applicationInfo?.uid ?: -1
-            if (direct >= 0 && direct != Process.SHELL_UID && direct != 0) {
-                return direct
             }
         }
         return -1

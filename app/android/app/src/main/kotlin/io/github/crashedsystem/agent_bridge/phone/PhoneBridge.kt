@@ -48,6 +48,13 @@ class PhoneBridge(
     )
 
     fun start() {
+        control.starter.addStatusListener { st ->
+            val map = st.toMap().toMutableMap()
+            map["activeOwners"] = control.activeOwnerCount()
+            mainHandler.post {
+                channelProvider()?.invokeMethod("onPhoneStatusChanged", map)
+            }
+        }
         control.start()
     }
 
@@ -71,6 +78,23 @@ class PhoneBridge(
                 val st = control.status().toMap().toMutableMap()
                 st["activeOwners"] = control.activeOwnerCount()
                 result.success(st)
+                return true
+            }
+            "phoneOpenShizuku" -> {
+                val launched = try {
+                    val intent = activity.packageManager
+                        .getLaunchIntentForPackage(io.github.crashedsystem.agent_bridge.phone.background.ShizukuStarter.SHIZUKU_PACKAGE)
+                    if (intent != null) {
+                        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                        activity.startActivity(intent)
+                        true
+                    } else {
+                        false
+                    }
+                } catch (_: Throwable) {
+                    false
+                }
+                result.success(launched)
                 return true
             }
             "phoneRequestShizukuPermission" -> {

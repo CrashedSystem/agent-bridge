@@ -110,6 +110,7 @@ class PlatformBridge {
   void Function(NotificationTarget target)? _onNotifTap;
   void Function(PhoneApprovalRequest req)? _onPhoneApproval;
   void Function(String approvalId)? _onPhoneApprovalExpired;
+  void Function(PhoneControlStatus status)? _onPhoneStatus;
   bool _handlerInstalled = false;
 
   void _ensureMethodCallHandler() {
@@ -128,6 +129,8 @@ class PlatformBridge {
       } else if (call.method == 'onPhoneApprovalExpired' && _onPhoneApprovalExpired != null && args is Map) {
         final id = args['approvalId'] as String?;
         if (id != null && id.isNotEmpty) _onPhoneApprovalExpired!(id);
+      } else if (call.method == 'onPhoneStatusChanged' && _onPhoneStatus != null && args is Map) {
+        _onPhoneStatus!(PhoneControlStatus.fromMap(args));
       }
     });
   }
@@ -140,9 +143,11 @@ class PlatformBridge {
   void setPhoneApprovalHandlers({
     void Function(PhoneApprovalRequest req)? onRequest,
     void Function(String approvalId)? onExpired,
+    void Function(PhoneControlStatus status)? onStatusChanged,
   }) {
     _onPhoneApproval = onRequest;
     _onPhoneApprovalExpired = onExpired;
+    _onPhoneStatus = onStatusChanged;
     _ensureMethodCallHandler();
   }
 
@@ -348,6 +353,15 @@ class PlatformBridge {
       return PhoneControlStatus.fromMap(raw);
     } catch (_) {
       return null;
+    }
+  }
+
+  Future<bool> openShizukuApp() async {
+    if (!isAndroid) return false;
+    try {
+      return (await _channel.invokeMethod<bool>('phoneOpenShizuku')) ?? false;
+    } catch (_) {
+      return false;
     }
   }
 
