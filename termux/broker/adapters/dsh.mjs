@@ -23,6 +23,27 @@ function hasCommand(bin) {
   }
 }
 
+function whichPath(bin) {
+  try {
+    const r = spawnSync('which', [bin], { encoding: 'utf8' });
+    return r.status === 0 ? r.stdout.trim().split(/\r?\n/)[0] || null : null;
+  } catch {
+    return null;
+  }
+}
+
+function isElfBinary(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(4);
+    fs.readSync(fd, buf, 0, 4, 0);
+    fs.closeSync(fd);
+    return buf.equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  } catch {
+    return false;
+  }
+}
+
 function parseTimestamp(v) {
   if (typeof v === 'number' && Number.isFinite(v)) return v < 1e12 ? v * 1000 : v;
   if (typeof v === 'string' && v.trim()) {
@@ -81,16 +102,20 @@ export class DshAdapter {
       const parts = process.env.AGENT_BRIDGE_DSH_CMD.split(/\s+/).filter(Boolean);
       return { cmd: parts[0], args: parts.slice(1), useGrun: false };
     }
-    const useGrun = hasCommand('grun');
+    // glibc-runner (2.0+) rejects bare command names — it only accepts an existing path —
+    // and cannot launch a wrapper script such as dsh-termux's bash launcher. Route `dsh`
+    // through grun only when it resolves to a real ELF binary; otherwise exec it directly.
+    const dshPath = whichPath('dsh');
+    const useGrun = Boolean(dshPath) && isElfBinary(dshPath) && hasCommand('grun');
     if (useGrun) {
       return {
         cmd: 'grun',
-        args: ['dsh', 'web', '--host', '127.0.0.1', '--port', '0', '--no-open'],
+        args: [dshPath, 'web', '--host', '127.0.0.1', '--port', '0', '--no-open'],
         useGrun: true,
       };
     }
     return {
-      cmd: 'dsh',
+      cmd: dshPath || 'dsh',
       args: ['web', '--host', '127.0.0.1', '--port', '0', '--no-open'],
       useGrun: false,
     };
