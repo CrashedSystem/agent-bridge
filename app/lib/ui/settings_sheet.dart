@@ -1,9 +1,11 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/app_controller.dart';
 import '../theme/app_theme.dart';
 import '../theme/palette.dart';
 import 'widgets/glass_bar.dart';
+import 'widgets/mist_motion.dart';
 
 class SettingsSheet extends StatefulWidget {
   const SettingsSheet({super.key, required this.controller});
@@ -148,21 +150,34 @@ class _SettingsSheetState extends State<SettingsSheet> {
                             Expanded(
                               child: Padding(
                                 padding: const EdgeInsets.symmetric(horizontal: 3),
-                                child: Material(
-                                  color: ctrl.themeMode == mode ? scheme.primary.withValues(alpha: 0.16) : ext.quietChipFill,
-                                  shape: const StadiumBorder(),
-                                  clipBehavior: Clip.antiAlias,
-                                  child: InkWell(
-                                    onTap: () => ctrl.setThemeMode(mode),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(vertical: 9),
-                                      child: Text(
-                                        label,
-                                        textAlign: TextAlign.center,
-                                        style: TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: ctrl.themeMode == mode ? FontWeight.w700 : FontWeight.w500,
-                                          color: ctrl.themeMode == mode ? scheme.primary : ext.muted,
+                                child: MistPressable(
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 220),
+                                    curve: MistMotion.smoothOut,
+                                    decoration: ShapeDecoration(
+                                      color: ctrl.themeMode == mode ? scheme.primary.withValues(alpha: 0.16) : ext.quietChipFill,
+                                      shape: const StadiumBorder(),
+                                    ),
+                                    child: Material(
+                                      type: MaterialType.transparency,
+                                      shape: const StadiumBorder(),
+                                      clipBehavior: Clip.antiAlias,
+                                      child: InkWell(
+                                        onTap: () {
+                                          HapticFeedback.selectionClick();
+                                          ctrl.setThemeMode(mode);
+                                        },
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(vertical: 9),
+                                          child: Text(
+                                            label,
+                                            textAlign: TextAlign.center,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: ctrl.themeMode == mode ? FontWeight.w700 : FontWeight.w500,
+                                              color: ctrl.themeMode == mode ? scheme.primary : ext.muted,
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -177,26 +192,36 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
                           for (final p in AccentPreset.values)
-                            GestureDetector(
-                              onTap: () => ctrl.setAccent(p),
-                              child: Column(
-                                children: [
-                                  AnimatedContainer(
-                                    duration: const Duration(milliseconds: 160),
-                                    width: 34,
-                                    height: 34,
-                                    decoration: BoxDecoration(
-                                      color: dark ? p.darkPrimary : p.lightPrimary,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: ctrl.accent == p ? scheme.onSurface : Colors.transparent,
-                                        width: 2.2,
+                            MistPressable(
+                              pressedScale: 0.92,
+                              child: GestureDetector(
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  ctrl.setAccent(p);
+                                },
+                                child: Column(
+                                  children: [
+                                    AnimatedContainer(
+                                      duration: const Duration(milliseconds: 220),
+                                      curve: MistMotion.smoothOut,
+                                      width: 34,
+                                      height: 34,
+                                      decoration: BoxDecoration(
+                                        color: dark ? p.darkPrimary : p.lightPrimary,
+                                        shape: BoxShape.circle,
+                                        border: Border.all(
+                                          color: ctrl.accent == p ? scheme.onSurface : Colors.transparent,
+                                          width: 2.2,
+                                        ),
+                                      ),
+                                      child: AnimatedSwitcher(
+                                        duration: const Duration(milliseconds: 180),
+                                        switchInCurve: MistMotion.smoothOut,
+                                        child: ctrl.accent == p
+                                            ? Icon(Icons.check_rounded, key: const ValueKey('check'), size: 17, color: dark ? p.onDarkPrimary : Colors.white)
+                                            : const SizedBox.shrink(key: ValueKey('empty')),
                                       ),
                                     ),
-                                    child: ctrl.accent == p
-                                        ? Icon(Icons.check_rounded, size: 17, color: dark ? p.onDarkPrimary : Colors.white)
-                                        : null,
-                                  ),
                                   const SizedBox(height: 5),
                                   Text(
                                     p.label.split(' ').last,
@@ -206,7 +231,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                                       color: ctrl.accent == p ? scheme.onSurface : ext.faint,
                                     ),
                                   ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
                         ],

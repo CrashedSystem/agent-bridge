@@ -314,7 +314,9 @@ ThemeData buildMistTheme({
     brightness: brightness,
     colorScheme: scheme,
     scaffoldBackgroundColor: ext.bgBottom,
-    splashFactory: InkSparkle.splashFactory,
+    splashFactory: NoSplash.splashFactory,
+    splashColor: Colors.transparent,
+    highlightColor: dark ? white.withValues(alpha: 0.06) : MistPalette.lightShadowInk.withValues(alpha: 0.045),
     extensions: [ext],
     dividerTheme: DividerThemeData(color: ext.hairline, thickness: 0.6, space: 1),
     cardTheme: CardThemeData(

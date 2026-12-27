@@ -1,10 +1,12 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_theme.dart';
+import 'mist_motion.dart';
 
 /// Full-screen Mist Glass backdrop: vertical mist gradient + two large subtle
 /// radial ambient glow orbs (top-right accent glow, bottom-left dusk haze) so
@@ -101,36 +103,81 @@ class _MistBackdropPainter extends CustomPainter {
       old.glowSecondary != glowSecondary;
 }
 
-/// Subtle tactile 0.97 press feedback for pills, cards, and floating glass keys.
+/// Spring-physics tactile press feedback for pills, cards, and floating glass keys.
+///
+/// Uses a tight press-in spring and a subtly elastic release spring while
+/// preserving velocity on rapid or interrupted taps.
 class MistPressable extends StatefulWidget {
-  const MistPressable({super.key, required this.child, this.enabled = true});
+  const MistPressable({
+    super.key,
+    required this.child,
+    this.enabled = true,
+    this.pressedScale = 0.965,
+  });
 
   final Widget child;
   final bool enabled;
+  final double pressedScale;
 
   @override
   State<MistPressable> createState() => _MistPressableState();
 }
 
-class _MistPressableState extends State<MistPressable> {
+class _MistPressableState extends State<MistPressable>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
   bool _pressed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController.unbounded(vsync: this, value: 1.0);
+  }
+
+  void _animateTo(double target, SpringDescription spring) {
+    final simulation = SpringSimulation(
+      spring,
+      _controller.value,
+      target,
+      _controller.velocity,
+      tolerance: MistMotion.springTolerance,
+    );
+    _controller.animateWith(simulation);
+  }
+
+  void _onDown() {
+    if (!widget.enabled || _pressed) return;
+    _pressed = true;
+    _animateTo(widget.pressedScale, MistMotion.pressInSpring);
+  }
+
+  void _onUp() {
+    if (!_pressed) return;
+    _pressed = false;
+    _animateTo(1.0, MistMotion.pressOutSpring);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Listener(
       behavior: HitTestBehavior.translucent,
-      onPointerDown: widget.enabled ? (_) => setState(() => _pressed = true) : null,
-      onPointerUp: (_) {
-        if (_pressed) setState(() => _pressed = false);
-      },
-      onPointerCancel: (_) {
-        if (_pressed) setState(() => _pressed = false);
-      },
-      child: AnimatedScale(
-        scale: _pressed ? 0.965 : 1.0,
-        duration: const Duration(milliseconds: 110),
-        curve: Curves.easeOutCubic,
+      onPointerDown: widget.enabled ? (_) => _onDown() : null,
+      onPointerUp: (_) => _onUp(),
+      onPointerCancel: (_) => _onUp(),
+      child: AnimatedBuilder(
+        animation: _controller,
         child: widget.child,
+        builder: (context, child) => Transform.scale(
+          scale: _controller.value,
+          alignment: Alignment.center,
+          child: child,
+        ),
       ),
     );
   }

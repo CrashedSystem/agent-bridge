@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/models.dart';
 import '../../theme/app_theme.dart';
+import 'mist_motion.dart';
 
 class ApprovalCard extends StatelessWidget {
   const ApprovalCard({
@@ -18,16 +19,17 @@ class ApprovalCard extends StatelessWidget {
     final ext = MistThemeExt.of(context);
     final scheme = Theme.of(context).colorScheme;
 
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      padding: const EdgeInsets.all(14),
-      decoration: ShapeDecoration(
-        color: ext.cardFill,
-        shape: RoundedSuperellipseBorder(
-          borderRadius: BorderRadius.circular(20),
-          side: BorderSide(color: ext.warn.withValues(alpha: 0.48), width: 0.9),
+    return MistEnter(
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 8),
+        padding: const EdgeInsets.all(14),
+        decoration: ShapeDecoration(
+          color: ext.cardFill,
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: BorderSide(color: ext.warn.withValues(alpha: 0.48), width: 0.9),
+          ),
         ),
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -115,6 +117,7 @@ class ApprovalCard extends StatelessWidget {
             ],
           ),
         ],
+      ),
       ),
     );
   }

@@ -1,8 +1,10 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models.dart';
 import '../../theme/app_theme.dart';
 import '../diff_sheet.dart';
+import 'mist_motion.dart';
 
 class ToolCard extends StatefulWidget {
   const ToolCard({super.key, required this.tool});
@@ -43,7 +45,10 @@ class _ToolCardState extends State<ToolCard> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
+              onTap: () {
+                HapticFeedback.selectionClick();
+                setState(() => _expanded = !_expanded);
+              },
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 child: Row(
@@ -82,17 +87,14 @@ class _ToolCardState extends State<ToolCard> {
                       ),
                     ),
                     const SizedBox(width: 4),
-                    Icon(
-                      _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                      size: 18,
-                      color: ext.faint,
-                    ),
+                    MistChevron(expanded: _expanded, color: ext.faint),
                   ],
                 ),
               ),
             ),
-            if (_expanded)
-              Padding(
+            MistCollapsible(
+              expanded: _expanded,
+              child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -119,6 +121,7 @@ class _ToolCardState extends State<ToolCard> {
                             showModalBottomSheet<void>(
                               context: context,
                               isScrollControlled: true,
+                              sheetAnimationStyle: MistMotion.sheetAnimationStyle,
                               builder: (_) => DiffSheet(diff: t.diff!, title: t.title),
                             );
                           },
@@ -128,6 +131,7 @@ class _ToolCardState extends State<ToolCard> {
                   ],
                 ),
               ),
+            ),
           ],
         ),
       ),

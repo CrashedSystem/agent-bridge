@@ -15,6 +15,7 @@ import 'terminal_sheet.dart';
 import 'widgets/approval_card.dart';
 import 'widgets/glass_bar.dart';
 import 'widgets/markdown_view.dart';
+import 'widgets/mist_motion.dart';
 import 'widgets/plan_card.dart';
 import 'widgets/thinking_card.dart';
 import 'widgets/tool_card.dart';
@@ -240,18 +241,21 @@ class _ChatScreenState extends State<ChatScreen> {
   void _openEngines() => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
+        sheetAnimationStyle: MistMotion.sheetAnimationStyle,
         builder: (_) => EngineSheet(controller: widget.controller),
       );
 
   void _openSettings() => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
+        sheetAnimationStyle: MistMotion.sheetAnimationStyle,
         builder: (_) => SettingsSheet(controller: widget.controller),
       );
 
   void _openWorkspace() => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
+        sheetAnimationStyle: MistMotion.sheetAnimationStyle,
         builder: (_) => WorkspaceSheet(
           controller: widget.controller,
           onInsertReference: _insertFileRef,
@@ -261,18 +265,21 @@ class _ChatScreenState extends State<ChatScreen> {
   void _openModels() => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
+        sheetAnimationStyle: MistMotion.sheetAnimationStyle,
         builder: (_) => ModelSheet(controller: widget.controller),
       );
 
   void _openTerminal() => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
+        sheetAnimationStyle: MistMotion.sheetAnimationStyle,
         builder: (_) => TerminalSheet(controller: widget.controller),
       );
 
   void _openDiff(String diff) => showModalBottomSheet<void>(
         context: context,
         isScrollControlled: true,
+        sheetAnimationStyle: MistMotion.sheetAnimationStyle,
         builder: (_) => DiffSheet(diff: diff),
       );
 
@@ -281,6 +288,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final scheme = Theme.of(context).colorScheme;
     showModalBottomSheet<void>(
       context: context,
+      sheetAnimationStyle: MistMotion.sheetAnimationStyle,
       builder: (ctx) => MistSheetShell(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -606,8 +614,11 @@ class _ChatScreenState extends State<ChatScreen> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          if (hasConversation && _showScrollToBottom)
-                            Padding(
+                          MistReveal(
+                            visible: hasConversation && _showScrollToBottom,
+                            slideOffset: const Offset(0, 0.25),
+                            beginScale: 0.85,
+                            child: Padding(
                               padding: const EdgeInsets.only(bottom: 10),
                               child: Center(
                                 child: SizedBox.square(
@@ -630,15 +641,37 @@ class _ChatScreenState extends State<ChatScreen> {
                                 ),
                               ),
                             ),
+                          ),
                           for (final apr in ctrl.pendingApprovals)
                             ApprovalCard(
+                              key: ValueKey('apr_${apr.approvalId}'),
                               request: apr,
                               onDecision: (d) => ctrl.answerApproval(apr, d),
                             ),
-                          if (_mentionResults.isNotEmpty) _mentionPopup(context),
-                          if (_showSlash) _slashPalette(context, ctrl),
-                          if (ctrl.draftAttachments.isNotEmpty || (ctrl.latestDiff != null && ctrl.latestDiff!.isNotEmpty))
-                            _composerTray(context, ctrl),
+                          MistReveal(
+                            visible: _mentionResults.isNotEmpty,
+                            slideOffset: const Offset(0, 0.08),
+                            beginScale: 0.96,
+                            child: _mentionResults.isNotEmpty
+                                ? _mentionPopup(context)
+                                : const SizedBox.shrink(),
+                          ),
+                          MistReveal(
+                            visible: _showSlash,
+                            slideOffset: const Offset(0, 0.08),
+                            beginScale: 0.96,
+                            child: _showSlash
+                                ? _slashPalette(context, ctrl)
+                                : const SizedBox.shrink(),
+                          ),
+                          MistReveal(
+                            visible: ctrl.draftAttachments.isNotEmpty || (ctrl.latestDiff != null && ctrl.latestDiff!.isNotEmpty),
+                            slideOffset: const Offset(0, 0.12),
+                            beginScale: 0.97,
+                            child: (ctrl.draftAttachments.isNotEmpty || (ctrl.latestDiff != null && ctrl.latestDiff!.isNotEmpty))
+                                ? _composerTray(context, ctrl)
+                                : const SizedBox.shrink(),
+                          ),
                           _floatingComposer(context, ctrl, activeEng),
                         ],
                       ),

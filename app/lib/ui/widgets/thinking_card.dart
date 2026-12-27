@@ -1,6 +1,8 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../theme/app_theme.dart';
+import 'mist_motion.dart';
 
 class ThinkingCard extends StatefulWidget {
   const ThinkingCard({
@@ -39,7 +41,10 @@ class _ThinkingCardState extends State<ThinkingCard> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
+              onTap: () {
+                HapticFeedback.selectionClick();
+                setState(() => _expanded = !_expanded);
+              },
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                 child: Row(
@@ -67,17 +72,14 @@ class _ThinkingCardState extends State<ThinkingCard> {
                       style: TextStyle(fontSize: 11, color: ext.faint),
                     ),
                     const SizedBox(width: 4),
-                    Icon(
-                      _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                      size: 18,
-                      color: ext.faint,
-                    ),
+                    MistChevron(expanded: _expanded, color: ext.faint),
                   ],
                 ),
               ),
             ),
-            if (_expanded)
-              Padding(
+            MistCollapsible(
+              expanded: _expanded,
+              child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
                 child: SelectableText(
                   widget.text,
@@ -88,6 +90,7 @@ class _ThinkingCardState extends State<ThinkingCard> {
                   ),
                 ),
               ),
+            ),
           ],
         ),
       ),

@@ -1,7 +1,9 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models.dart';
 import '../../theme/app_theme.dart';
+import 'mist_motion.dart';
 
 class PlanCard extends StatefulWidget {
   const PlanCard({super.key, required this.items});
@@ -37,7 +39,10 @@ class _PlanCardState extends State<PlanCard> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
+              onTap: () {
+                HapticFeedback.selectionClick();
+                setState(() => _expanded = !_expanded);
+              },
               child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 child: Row(
@@ -49,17 +54,14 @@ class _PlanCardState extends State<PlanCard> {
                       style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                     ),
                     const Spacer(),
-                    Icon(
-                      _expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                      size: 18,
-                      color: ext.faint,
-                    ),
+                    MistChevron(expanded: _expanded, color: ext.faint),
                   ],
                 ),
               ),
             ),
-            if (_expanded)
-              Padding(
+            MistCollapsible(
+              expanded: _expanded,
+              child: Padding(
                 padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -98,6 +100,7 @@ class _PlanCardState extends State<PlanCard> {
                   ],
                 ),
               ),
+            ),
           ],
         ),
       ),
