@@ -113,7 +113,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (ep === 'session/create') {
-      const id = `dsh_s_${sessions.size + 1}`;
+      const id = `dsh_s_${crypto.randomBytes(4).toString('hex')}`;
       sessions.set(id, {
         sessionId: id,
         cwd: args.request?.cwd || '/tmp',
@@ -193,13 +193,41 @@ const server = http.createServer(async (req, res) => {
                 },
               },
             ]
-          : [];
+          : sid === 'dsh_ctx_replay'
+            ? [
+                {
+                  event: {
+                    seq: 1,
+                    time: Date.now() - 10000,
+                    type: 'user/message',
+                    data: {
+                      id: 'du_ctx',
+                      source: { kind: 'user' },
+                      content: [
+                        { type: 'text', text: 'DSH visible question' },
+                        { type: 'text', text: '<agent-bridge-system-context>\n## Android 백그라운드 기기 제어 규칙\n</agent-bridge-system-context>' },
+                      ],
+                    },
+                  },
+                },
+                {
+                  event: {
+                    seq: 2,
+                    time: Date.now() - 9000,
+                    type: 'assistant/message',
+                    data: { message: { id: 'da_ctx', role: 'assistant', content: [{ type: 'text', text: 'DSH clean reply' }] } },
+                  },
+                },
+              ]
+            : [];
       return rpcOk(res, { records, hasMore: false });
     }
 
     if (ep === 'session/prompt') {
       const sid = args.request.sessionId;
-      const text = args.request.content?.[0]?.text || '';
+      const content = Array.isArray(args.request.content) ? args.request.content : [];
+      const text = content[0]?.text || '';
+      const joined = content.map((b) => b?.text || '').join('\n');
       rpcOk(res, { accepted: true });
 
       const sub = followStreams.get(sid);
@@ -270,7 +298,15 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const answer = `DSH answer: ${text}`;
+        const answer = text.includes('INSPECT_PHONE_WIRING')
+          ? JSON.stringify({
+              hasEnvPort: Boolean(process.env.AGENT_BRIDGE_PORT),
+              hasEnvCli: Boolean(process.env.AGENT_BRIDGE_PHONE_CLI),
+              contentBlockCount: content.length,
+              hasPhoneRules: joined.includes('SafetyGate') && joined.includes('<agent-bridge-system-context>'),
+              hasCliUsage: joined.includes('Termux shell CLI'),
+            })
+          : `DSH answer: ${text}`;
         if (sub.assistantStream) {
           // Deliver the live text-delta frame as multi-fragment RFC 6455 WS frames
           sendFragmentedJson(sub.ws, {

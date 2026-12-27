@@ -65,6 +65,16 @@ fi
 
 chmod 700 "$DEST/agent-keeper" "$DEST/broker/server.mjs" "$DEST/broker/phone-mcp.mjs"
 
+mkdir -p "$DEST/bin"
+cat > "$DEST/bin/agent-bridge-phone" <<'PHONECLI'
+#!/data/data/com.termux/files/usr/bin/env bash
+exec node "${AGENT_BRIDGE_HOME:-$HOME/agent-bridge}/broker/phone-mcp.mjs" "$@"
+PHONECLI
+chmod 700 "$DEST/bin/agent-bridge-phone"
+if [ -n "${PREFIX:-}" ] && [ -d "$PREFIX/bin" ] && [ -w "$PREFIX/bin" ]; then
+  ln -sf "$DEST/bin/agent-bridge-phone" "$PREFIX/bin/agent-bridge-phone"
+fi
+
 # 3. Check shared storage access
 SHARED_OK=0
 if [ -d "$SHARED" ] && [ -w "$SHARED" ]; then

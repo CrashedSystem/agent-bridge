@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Mock Codex app-server (`codex app-server`) for automated E2E tests.
+import crypto from 'node:crypto';
 import readline from 'node:readline';
 
 const rl = readline.createInterface({ input: process.stdin });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 
 let pendingApproval = null;
+let lastDevInstructions = '';
+const joinedArgv = process.argv.join(' ');
 
 rl.on('line', (line) => {
   if (!line.trim()) return;
@@ -43,7 +46,8 @@ rl.on('line', (line) => {
   } else if (msg.method === 'model/list') {
     send({ id: msg.id, result: { data: [{ id: 'gpt-5.3-codex', displayName: 'GPT-5.3 Codex' }] } });
   } else if (msg.method === 'thread/start') {
-    send({ id: msg.id, result: { thread: { id: 'cx_thread_1' }, model: 'gpt-5.3-codex' } });
+    lastDevInstructions = String(msg.params?.developerInstructions || '');
+    send({ id: msg.id, result: { thread: { id: `cx_thread_${crypto.randomBytes(4).toString('hex')}` }, model: 'gpt-5.3-codex' } });
   } else if (msg.method === 'thread/list') {
     send({
       id: msg.id,
@@ -54,6 +58,9 @@ rl.on('line', (line) => {
       },
     });
   } else if (msg.method === 'thread/resume' || msg.method === 'thread/read') {
+    if (msg.method === 'thread/resume' && msg.params?.developerInstructions) {
+      lastDevInstructions = String(msg.params.developerInstructions);
+    }
     const tid = msg.params.threadId;
     send({
       id: msg.id,
@@ -85,7 +92,16 @@ rl.on('line', (line) => {
     send({ id: msg.id, result: { turn: { id: turnId } } });
     send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
     send({ method: 'item/reasoning/summaryTextDelta', params: { threadId, turnId, delta: 'Analyzing repo...' } });
-    if (text.includes('RUN_CMD')) {
+    if (text.includes('INSPECT_PHONE_WIRING')) {
+      const report = {
+        hasMcpArg: joinedArgv.includes('mcp_servers.agent_bridge_phone.command=') && joinedArgv.includes('phone-mcp.mjs'),
+        hasDevInstructions: lastDevInstructions.length > 0,
+        hasPhoneRules: lastDevInstructions.includes('SafetyGate') && lastDevInstructions.includes('agent-bridge-phone'),
+        hasEnvCli: Boolean(process.env.AGENT_BRIDGE_PHONE_CLI),
+      };
+      send({ method: 'item/agentMessage/delta', params: { threadId, turnId, delta: JSON.stringify(report) } });
+      send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+    } else if (text.includes('RUN_CMD')) {
       send({
         method: 'item/started',
         params: { threadId, turnId, item: { id: 'cmd_1', type: 'commandExecution', command: 'ls -la' } },

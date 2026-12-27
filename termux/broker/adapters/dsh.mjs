@@ -10,6 +10,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import {
+  buildPhoneEnvVars,
+  hasPhoneContextBlock,
+  isPhonePromptEnabled,
+  stripPhoneContextBlock,
+  wrapPhoneContextBlock,
+} from '../phone-mcp.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DNS_PRELOAD = path.resolve(__dirname, '../../dns.mjs');
@@ -79,6 +86,7 @@ export class DshAdapter {
     this._approvals = new Map();
     this._loadedSessions = new Set();
     this._sawStreamDelta = new Set();
+    this._phonePromptInjected = new Set();
     this._sessionFiles = new Map(); // sessionId -> file path on disk
     this._lastDiskScanAt = 0;
   }
@@ -96,6 +104,11 @@ export class DshAdapter {
       cwd: this.defaultCwd,
       baseUrl: this.baseUrl,
       models: this.models,
+      phoneControl: {
+        mcp: false,
+        cli: true,
+        instructions: isPhonePromptEnabled(),
+      },
     };
   }
 
@@ -190,7 +203,7 @@ export class DshAdapter {
     this.error = null;
 
     const { cmd, args, useGrun } = this._commandSpec();
-    const env = { ...process.env };
+    const env = { ...process.env, ...buildPhoneEnvVars(this.brokerAuth) };
     if (useGrun) {
       delete env.LD_PRELOAD;
       if (fs.existsSync(DNS_PRELOAD)) {
@@ -252,6 +265,7 @@ export class DshAdapter {
         this._approvals.clear();
         this._followed.clear();
         this._sawStreamDelta.clear();
+        this._phonePromptInjected.clear();
         this.store.emit('engine', this.info());
       }
     });
@@ -287,6 +301,7 @@ export class DshAdapter {
     this._approvals.clear();
     this._followed.clear();
     this._sawStreamDelta.clear();
+    this._phonePromptInjected.clear();
     if (this.child) {
       const c = this.child;
       this.child = null;
@@ -294,19 +309,21 @@ export class DshAdapter {
       try {
         c.kill('SIGTERM');
       } catch {}
-      await new Promise((resolve) => {
-        const t = setTimeout(() => {
-          try {
-            c.kill('SIGKILL');
-          } catch {}
-          resolve();
-        }, 2000);
-        t.unref?.();
-        c.once('exit', () => {
-          clearTimeout(t);
-          resolve();
+      if (c.exitCode === null && c.signalCode === null) {
+        await new Promise((resolve) => {
+          const t = setTimeout(() => {
+            try {
+              c.kill('SIGKILL');
+            } catch {}
+            resolve();
+          }, 2000);
+          t.unref?.();
+          c.once('exit', () => {
+            clearTimeout(t);
+            resolve();
+          });
         });
-      });
+      }
     }
     this.status = 'stopped';
     this.cookieHeader = null;
@@ -839,7 +856,7 @@ export class DshAdapter {
     return { origin: header?.origin, cwd: header?.cwd, title, firstPrompt };
   }
 
-  _parseDshEvents(events) {
+  _parseDshEvents(events, sessionId = null) {
     const msgs = [];
     let currentAsst = null;
     const ensureAsst = () => {
@@ -871,7 +888,11 @@ export class DshAdapter {
       const d = ev.data || ev;
       if (type === 'user/message') {
         if (d.source?.kind && d.source.kind !== 'user') continue;
-        const text = textOf(d.content);
+        let text = textOf(d.content);
+        if (hasPhoneContextBlock(text)) {
+          if (sessionId) this._phonePromptInjected.add(sessionId);
+          text = stripPhoneContextBlock(text);
+        }
         if (text.trim()) {
           currentAsst = null;
           msgs.push({
@@ -941,7 +962,7 @@ export class DshAdapter {
         });
         const records = Array.isArray(page?.records) ? page.records : [];
         const events = records.map((r) => r?.event || r).filter(Boolean);
-        const msgs = this._parseDshEvents(events);
+        const msgs = this._parseDshEvents(events, sessionId);
         if (msgs.length > 0) {
           this._loadedSessions.add(sessionId);
           this._lastLoadedAt.set(sessionId, Date.now());
@@ -973,7 +994,7 @@ export class DshAdapter {
           else events.push(obj);
         } catch {}
       }
-      const msgs = this._parseDshEvents(events);
+      const msgs = this._parseDshEvents(events, sessionId);
       if (msgs.length > 0) {
         this._loadedSessions.add(sessionId);
         this._lastLoadedAt.set(sessionId, Date.now());
@@ -1029,6 +1050,7 @@ export class DshAdapter {
     this._loadedSessions.delete(sessionId);
     this._followed.delete(sessionId);
     this._sawStreamDelta.delete(sessionId);
+    this._phonePromptInjected.delete(sessionId);
     if (this.status === 'running' && this.cookieHeader) {
       try {
         await this._rpcCall('workspace/archiveSession', {
@@ -1052,6 +1074,9 @@ export class DshAdapter {
       const newId = res?.sessionId || res?.id;
       if (newId) {
         this._loadedSessions.add(newId);
+        if (this._phonePromptInjected.has(sessionId)) {
+          this._phonePromptInjected.add(newId);
+        }
         const rec = this.store.upsertSession(this.id, newId, {
           title: `${orig?.title || 'DSH Session'} (fork)`,
           cwd: orig?.cwd || this.defaultCwd,
@@ -1083,9 +1108,21 @@ export class DshAdapter {
         content.push({ type: 'text', text: `[Attached file: ${att.path}]` });
       }
     }
-    await this._rpcCall('session/prompt', {
-      request: { requestId: id, sessionId, mode: 'queue', content },
-    });
+    const isSlash = typeof text === 'string' && text.trim().startsWith('/');
+    let injectedPhoneContext = false;
+    if (isPhonePromptEnabled() && !isSlash && !this._phonePromptInjected.has(sessionId)) {
+      content.push({ type: 'text', text: wrapPhoneContextBlock({ mode: 'cli' }) });
+      this._phonePromptInjected.add(sessionId);
+      injectedPhoneContext = true;
+    }
+    try {
+      await this._rpcCall('session/prompt', {
+        request: { requestId: id, sessionId, mode: 'queue', content },
+      });
+    } catch (err) {
+      if (injectedPhoneContext) this._phonePromptInjected.delete(sessionId);
+      throw err;
+    }
     return { accepted: true, requestId: id };
   }
 

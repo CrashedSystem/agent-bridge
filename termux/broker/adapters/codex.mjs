@@ -7,6 +7,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { StdioJsonRpc } from '../jsonrpc.mjs';
+import {
+  buildCodexPhoneMcpArgs,
+  buildPhoneEnvVars,
+  buildPhoneInstructionBlock,
+  isPhoneMcpEnabled,
+  isPhonePromptEnabled,
+} from '../phone-mcp.mjs';
 
 const CODEX_MODES = {
   'read-only': {
@@ -72,15 +79,21 @@ export class CodexAdapter {
       cwd: this.defaultCwd,
       mode: this.mode,
       models: this.models,
+      phoneControl: {
+        mcp: isPhoneMcpEnabled(),
+        cli: true,
+        instructions: isPhonePromptEnabled(),
+      },
     };
   }
 
   _commandSpec() {
+    const mcpArgs = buildCodexPhoneMcpArgs(this.brokerAuth);
     if (process.env.AGENT_BRIDGE_CODEX_CMD) {
       const parts = process.env.AGENT_BRIDGE_CODEX_CMD.split(/\s+/).filter(Boolean);
-      return { cmd: parts[0], args: parts.slice(1) };
+      return { cmd: parts[0], args: [...parts.slice(1), ...mcpArgs] };
     }
-    return { cmd: 'codex', args: ['app-server'] };
+    return { cmd: 'codex', args: [...mcpArgs, 'app-server'] };
   }
 
   async start({ cwd, mode } = {}) {
@@ -94,11 +107,12 @@ export class CodexAdapter {
     this.error = null;
 
     const { cmd, args } = this._commandSpec();
-    this.log(`starting: ${cmd} ${args.join(' ')}`);
+    const safeArgs = args.map((a) => a.replace(/(AGENT_BRIDGE_TOKEN=)("[^"]*"|[^,}\s]+)/g, '$1"<redacted>"'));
+    this.log(`starting: ${cmd} ${safeArgs.join(' ')}`);
 
     const child = spawn(cmd, args, {
       cwd: this.defaultCwd,
-      env: { ...process.env },
+      env: { ...process.env, ...buildPhoneEnvVars(this.brokerAuth) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -187,19 +201,21 @@ export class CodexAdapter {
       try {
         c.kill('SIGTERM');
       } catch {}
-      await new Promise((resolve) => {
-        const t = setTimeout(() => {
-          try {
-            c.kill('SIGKILL');
-          } catch {}
-          resolve();
-        }, 2000);
-        t.unref?.();
-        c.once('exit', () => {
-          clearTimeout(t);
-          resolve();
+      if (c.exitCode === null && c.signalCode === null) {
+        await new Promise((resolve) => {
+          const t = setTimeout(() => {
+            try {
+              c.kill('SIGKILL');
+            } catch {}
+            resolve();
+          }, 2000);
+          t.unref?.();
+          c.once('exit', () => {
+            clearTimeout(t);
+            resolve();
+          });
         });
-      });
+      }
     }
     this._stopping = false;
     this.status = 'stopped';
@@ -218,13 +234,25 @@ export class CodexAdapter {
     const targetCwd = cwd || this.defaultCwd;
     const mKey = mode && CODEX_MODES[mode] ? mode : this.mode;
     const modeParams = CODEX_MODES[mKey] || CODEX_MODES.auto;
-
-    const res = await this.rpc.request('thread/start', {
+    const developerInstructions = isPhonePromptEnabled() ? buildPhoneInstructionBlock({ mode: 'mcp' }) : null;
+    const baseParams = {
       cwd: targetCwd,
       approvalPolicy: modeParams.approvalPolicy,
       sandbox: modeParams.sandbox,
       ...(model ? { model } : {}),
-    });
+    };
+
+    let res;
+    if (developerInstructions) {
+      try {
+        res = await this.rpc.request('thread/start', { ...baseParams, developerInstructions });
+      } catch (err) {
+        this.log(`thread/start with developerInstructions rejected (${err.message}); retrying without it`);
+        res = await this.rpc.request('thread/start', baseParams);
+      }
+    } else {
+      res = await this.rpc.request('thread/start', baseParams);
+    }
 
     const threadId = res?.thread?.id || res?.threadId || res?.id || `cx_${crypto.randomUUID()}`;
     this._resumedThreads.add(threadId);
@@ -426,8 +454,22 @@ export class CodexAdapter {
     await this.ensureRunning();
     let thread = null;
     if (!this._resumedThreads.has(sessionId)) {
+      const developerInstructions = isPhonePromptEnabled() ? buildPhoneInstructionBlock({ mode: 'mcp' }) : null;
       try {
-        const res = await this.rpc.request('thread/resume', { threadId: sessionId }, { timeoutMs: 15_000 });
+        let res;
+        if (developerInstructions) {
+          try {
+            res = await this.rpc.request(
+              'thread/resume',
+              { threadId: sessionId, developerInstructions },
+              { timeoutMs: 15_000 },
+            );
+          } catch {
+            res = await this.rpc.request('thread/resume', { threadId: sessionId }, { timeoutMs: 15_000 });
+          }
+        } else {
+          res = await this.rpc.request('thread/resume', { threadId: sessionId }, { timeoutMs: 15_000 });
+        }
         this._resumedThreads.add(sessionId);
         thread = res?.thread || res;
       } catch {}

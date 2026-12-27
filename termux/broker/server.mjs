@@ -15,7 +15,7 @@ import { listDirectory, readWorkspaceFile, searchWorkspaceFiles } from './worksp
 import { runShellCommand } from './terminal.mjs';
 import { FIXED_PHONE_TOOLS, PHONE_AGENT_PROMPT } from './phone-mcp.mjs';
 
-export const VERSION = '0.3.3';
+export const VERSION = '0.4.2';
 const DEFAULT_PORT = Number(process.env.AGENT_BRIDGE_PORT || 18791);
 const DEFAULT_RUNDIR = process.env.AGENT_BRIDGE_RUNDIR || path.join(os.homedir(), '.agent-bridge');
 
@@ -193,7 +193,7 @@ export async function startBroker({
 
       if (method === 'POST' && pathname === '/v1/token/rotate') {
         token = crypto.randomBytes(32).toString('hex');
-        engines.setBrokerAuth({ port: boundPort, token });
+        engines.setBrokerAuth({ port: boundPort, token, rundir });
         if (persistState) {
           ensureDir(rundir);
           const tokPath = path.join(rundir, 'token');
@@ -484,7 +484,7 @@ export async function startBroker({
     }
   }
   boundPort = actualPort;
-  engines.setBrokerAuth({ port: actualPort, token });
+  engines.setBrokerAuth({ port: actualPort, token, rundir });
 
   if (persistState) {
     saveState(rundir, {

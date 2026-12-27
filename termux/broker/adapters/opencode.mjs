@@ -6,12 +6,19 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { StdioJsonRpc } from '../jsonrpc.mjs';
+import {
+  buildAcpPhoneMcpServers,
+  buildPhoneEnvVars,
+  hasPhoneContextBlock,
+  isPhoneMcpEnabled,
+  isPhonePromptEnabled,
+  stripPhoneContextBlock,
+  wrapPhoneContextBlock,
+} from '../phone-mcp.mjs';
 
 const execFileAsync = promisify(execFile);
-const PHONE_MCP_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../phone-mcp.mjs');
 
 function extractText(content) {
   if (!content) return '';
@@ -129,6 +136,8 @@ export class OpenCodeAdapter {
     this._replayBuffers = new Map(); // sessionId -> ChatMessage[] during session/load
     this._replayNeedsBreak = new WeakSet();
     this._replayTextAfterToolCount = new WeakMap();
+    this._phoneMcpAttached = new Map(); // sessionId -> boolean
+    this._phonePromptInjected = new Set(); // sessionId
     this._lastCliScanAt = 0;
   }
 
@@ -144,6 +153,11 @@ export class OpenCodeAdapter {
       error: this.error,
       cwd: this.defaultCwd,
       models: this.models,
+      phoneControl: {
+        mcp: isPhoneMcpEnabled(),
+        cli: true,
+        instructions: isPhonePromptEnabled(),
+      },
     };
   }
 
@@ -168,7 +182,7 @@ export class OpenCodeAdapter {
 
     const child = spawn(cmd, args, {
       cwd: this.defaultCwd,
-      env: { ...process.env },
+      env: { ...process.env, ...buildPhoneEnvVars(this.brokerAuth) },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -205,6 +219,8 @@ export class OpenCodeAdapter {
         this._loadingPromises.clear();
         this._replayBuffers.clear();
         this._approvals.clear();
+        this._phoneMcpAttached.clear();
+        this._phonePromptInjected.clear();
         this.store.emit('engine', this.info());
       }
     });
@@ -218,7 +234,7 @@ export class OpenCodeAdapter {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
           },
-          clientInfo: { name: 'agent-bridge', version: '0.2.0' },
+          clientInfo: { name: 'agent-bridge', version: '0.4.2' },
         },
         { timeoutMs: 20_000 },
       );
@@ -270,6 +286,8 @@ export class OpenCodeAdapter {
     this._loadingPromises.clear();
     this._replayBuffers.clear();
     this._approvals.clear();
+    this._phoneMcpAttached.clear();
+    this._phonePromptInjected.clear();
     if (this.child) {
       const c = this.child;
       this.child = null;
@@ -278,19 +296,21 @@ export class OpenCodeAdapter {
       try {
         c.kill('SIGTERM');
       } catch {}
-      await new Promise((resolve) => {
-        const t = setTimeout(() => {
-          try {
-            c.kill('SIGKILL');
-          } catch {}
-          resolve();
-        }, 2000);
-        t.unref?.();
-        c.once('exit', () => {
-          clearTimeout(t);
-          resolve();
+      if (c.exitCode === null && c.signalCode === null) {
+        await new Promise((resolve) => {
+          const t = setTimeout(() => {
+            try {
+              c.kill('SIGKILL');
+            } catch {}
+            resolve();
+          }, 2000);
+          t.unref?.();
+          c.once('exit', () => {
+            clearTimeout(t);
+            resolve();
+          });
         });
-      });
+      }
     }
     this._stopping = false;
     this.status = 'stopped';
@@ -305,19 +325,7 @@ export class OpenCodeAdapter {
   }
 
   _phoneMcpServers() {
-    if (this.id !== 'opencode' || process.env.AGENT_BRIDGE_PHONE_MCP === '0') return [];
-    if (!this.brokerAuth?.port || !this.brokerAuth?.token) return [];
-    return [
-      {
-        name: 'agent-bridge-phone',
-        command: process.execPath,
-        args: [PHONE_MCP_PATH],
-        env: [
-          { name: 'AGENT_BRIDGE_PORT', value: String(this.brokerAuth.port) },
-          { name: 'AGENT_BRIDGE_TOKEN', value: String(this.brokerAuth.token) },
-        ],
-      },
-    ];
+    return buildAcpPhoneMcpServers(this.brokerAuth);
   }
 
   async createSession({ cwd, model } = {}) {
@@ -325,14 +333,21 @@ export class OpenCodeAdapter {
     const targetCwd = cwd || this.defaultCwd;
     const mcpServers = this._phoneMcpServers();
     let res;
+    let mcpAttached = false;
     try {
       res = await this.rpc.request('session/new', { cwd: targetCwd, mcpServers });
-    } catch {
+      mcpAttached = mcpServers.length > 0;
+    } catch (err) {
+      if (mcpServers.length === 0) throw err;
+      this.log(`session/new with phone MCP rejected (${err.message}); retrying without mcpServers`);
       res = await this.rpc.request('session/new', { cwd: targetCwd, mcpServers: [] });
+      mcpAttached = false;
     }
     const sessionId = res?.sessionId || `oc_${crypto.randomUUID()}`;
     this._loadedSessions.add(sessionId);
     this._lastLoadedAt.set(sessionId, Date.now());
+    this._phoneMcpAttached.set(sessionId, mcpAttached);
+    if (mcpAttached) this.log(`session/new ${sessionId}: phone MCP attached`);
     const sessionModels = sessionModelsFromResult(res);
     if (sessionModels && sessionModels.models.length > 0) {
       this.models = sessionModels.models;
@@ -493,22 +508,28 @@ export class OpenCodeAdapter {
     try {
       const mcpServers = this._phoneMcpServers();
       let res;
+      let mcpAttached = false;
       try {
         res = await this.rpc.request(
           'session/load',
           { sessionId, cwd: cwd || this.defaultCwd, mcpServers },
           { timeoutMs: 15_000 },
         );
+        mcpAttached = mcpServers.length > 0;
       } catch (err) {
         if (mcpServers.length === 0) throw err;
+        this.log(`session/load ${sessionId} with phone MCP rejected (${err.message}); retrying without mcpServers`);
         buf.length = 0;
         res = await this.rpc.request(
           'session/load',
           { sessionId, cwd: cwd || this.defaultCwd, mcpServers: [] },
           { timeoutMs: 15_000 },
         );
+        mcpAttached = false;
       }
       this._loadedSessions.add(sessionId);
+      this._phoneMcpAttached.set(sessionId, mcpAttached);
+      if (mcpAttached) this.log(`session/load ${sessionId}: phone MCP attached`);
       const sessionModels = sessionModelsFromResult(res);
       if (sessionModels && sessionModels.models.length > 0) {
         this.models = sessionModels.models;
@@ -516,10 +537,21 @@ export class OpenCodeAdapter {
       }
       if (buf.length > 0) {
         this._settleReplayTools(buf);
+        const cleaned = [];
+        for (const m of buf) {
+          if (m.role === 'user' && m.text) {
+            if (hasPhoneContextBlock(m.text)) {
+              this._phonePromptInjected.add(sessionId);
+              m.text = stripPhoneContextBlock(m.text);
+            }
+            if (!m.text && (!m.attachments || m.attachments.length === 0)) continue;
+          }
+          cleaned.push(m);
+        }
         this.store.hydrateMessages(
           this.id,
           sessionId,
-          buf,
+          cleaned,
           { model: sessionModels?.currentModelId || undefined },
           { force: true },
         );
@@ -586,6 +618,10 @@ export class OpenCodeAdapter {
             });
           }
         }
+        if (role === 'user' && hasPhoneContextBlock(text)) {
+          this._phonePromptInjected.add(sessionId);
+          text = stripPhoneContextBlock(text);
+        }
         if (text || thinking || tools.length) {
           msgs.push({
             id: info.id || `oc_h_${msgs.length}`,
@@ -646,6 +682,8 @@ export class OpenCodeAdapter {
   async deleteSession(sessionId) {
     this._loadedSessions.delete(sessionId);
     this._lastLoadedAt.delete(sessionId);
+    this._phoneMcpAttached.delete(sessionId);
+    this._phonePromptInjected.delete(sessionId);
     this.store.delete(this.id, sessionId);
     return { deleted: true };
   }
@@ -653,11 +691,27 @@ export class OpenCodeAdapter {
   async forkSession(sessionId) {
     await this.ensureRunning();
     const orig = this.store.get(this.id, sessionId);
+    const mcpServers = this._phoneMcpServers();
     try {
-      const res = await this.rpc.request('session/fork', { sessionId, cwd: orig?.cwd || this.defaultCwd });
+      let res;
+      let mcpAttached = this._phoneMcpAttached.get(sessionId) ?? false;
+      try {
+        res = await this.rpc.request('session/fork', {
+          sessionId,
+          cwd: orig?.cwd || this.defaultCwd,
+          ...(mcpServers.length > 0 ? { mcpServers } : {}),
+        });
+        if (mcpServers.length > 0) mcpAttached = true;
+      } catch {
+        res = await this.rpc.request('session/fork', { sessionId, cwd: orig?.cwd || this.defaultCwd });
+      }
       const newId = res?.sessionId || `oc_${crypto.randomUUID()}`;
       this._loadedSessions.add(newId);
       this._lastLoadedAt.set(newId, Date.now());
+      this._phoneMcpAttached.set(newId, mcpAttached);
+      if (this._phonePromptInjected.has(sessionId)) {
+        this._phonePromptInjected.add(newId);
+      }
       const rec = this.store.upsertSession(this.id, newId, {
         title: `${orig?.title || 'Chat'} (fork)`,
         cwd: orig?.cwd || this.defaultCwd,
@@ -699,6 +753,15 @@ export class OpenCodeAdapter {
       }
     }
 
+    const isSlash = typeof text === 'string' && text.trim().startsWith('/');
+    let injectedPhoneContext = false;
+    if (isPhonePromptEnabled() && !isSlash && !this._phonePromptInjected.has(sessionId)) {
+      const mode = this._phoneMcpAttached.get(sessionId) === false ? 'cli' : 'mcp';
+      promptBlocks.push({ type: 'text', text: wrapPhoneContextBlock({ mode }) });
+      this._phonePromptInjected.add(sessionId);
+      injectedPhoneContext = true;
+    }
+
     this.rpc
       .request('session/prompt', { sessionId, prompt: promptBlocks }, { timeoutMs: 0 })
       .then((res) => {
@@ -712,6 +775,7 @@ export class OpenCodeAdapter {
         });
       })
       .catch((err) => {
+        if (injectedPhoneContext) this._phonePromptInjected.delete(sessionId);
         this._lastLoadedAt.set(sessionId, Date.now());
         this.store.emitEvent(this.id, sessionId, 'turn.end', {
           turnId,

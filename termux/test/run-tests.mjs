@@ -650,30 +650,176 @@ async function run() {
         mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
         const initRes = await waitMcpId(1);
         assert.equal(initRes.result.serverInfo.name, 'agent-bridge-phone');
+        assert.match(initRes.result.instructions, /SafetyGate/);
 
         mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
         const listRes = await waitMcpId(2);
         assert.equal(listRes.result.tools.length, 10);
 
+        mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} }) + '\n');
+        const resList = await waitMcpId(3);
+        assert.equal(resList.result.resources[0].uri, 'phone://instructions');
+
+        mcpProc.stdin.write(
+          JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'resources/read', params: { uri: 'phone://instructions' } }) + '\n',
+        );
+        const resRead = await waitMcpId(4);
+        assert.match(resRead.result.contents[0].text, /SafetyGate/);
+
+        mcpProc.stdin.write(
+          JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'prompts/get', params: { name: 'phone_control_rules' } }) + '\n',
+        );
+        const promptGet = await waitMcpId(5);
+        assert.match(promptGet.result.messages[0].content.text, /SafetyGate/);
+
         mcpProc.stdin.write(
           JSON.stringify({
             jsonrpc: '2.0',
-            id: 3,
+            id: 6,
             method: 'tools/call',
             params: { name: 'screen', arguments: { background: true } },
           }) + '\n',
         );
-        const callRes = await waitMcpId(3);
+        const callRes = await waitMcpId(6);
         assert.equal(callRes.result.isError, false);
         assert.match(callRes.result.content[0].text, /화면 b1 · Notes/);
+
+        // Also test CLI mode (`node phone-mcp.mjs call screen '{"background":true}'`) using rundir auth fallback!
+        phoneWs.waitFor((m) => m.type === 'phone.invoke' && m.name === 'apps').then((reqMsg) => {
+          phoneWs.send({
+            type: 'phone.result',
+            callId: reqMsg.callId,
+            result: { ok: true, text: 'Notes · com.example.notes' },
+          });
+        });
+        const cliOut = await new Promise((resolve, reject) => {
+          const p = spawn('node', [mcpPath, 'call', 'apps', '{}'], {
+            env: { ...process.env, AGENT_BRIDGE_RUNDIR: tmpDir, AGENT_BRIDGE_PORT: String(port) },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let out = '';
+          let err = '';
+          p.stdout.on('data', (c) => (out += c));
+          p.stderr.on('data', (c) => (err += c));
+          p.on('close', (code) => (code === 0 ? resolve(out) : reject(new Error(`cli exit ${code}: ${err} ${out}`))));
+        });
+        assert.match(cliOut, /com\.example\.notes/);
       } finally {
         mcpProc.kill('SIGTERM');
         phoneWs.close();
       }
-      console.log('PASS 11. Phone-control MCP server (10 fixed tools) + WS phone.invoke/phone.result E2E');
+      console.log('PASS 11. Phone-control MCP server (tools/resources/prompts) + CLI mode + WS bridge E2E');
     }
 
-    console.log('\nALL 11 EXPANDED TERMUX TESTS PASSED!');
+    // 12. Universal phone-control wiring across ALL engines: OpenCode ACP, Custom ACP, ACP without MCP fallback, Codex, and DSH
+    {
+      const ws12 = await connectWs(port, token);
+      await ws12.waitFor((m) => m.type === 'ready');
+      try {
+        // 12a. OpenCode ACP: attaches agent-bridge-phone MCP, injects rules on turn 1 only, strips context on replay
+        const ocNew = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'opencode', cwd: workDir } });
+        const ocS = ocNew.json.session.id;
+        let seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/opencode/${ocS}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'opencode' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const ocMsg1 = await reqJson(port, 'GET', `/v1/sessions/opencode/${ocS}/messages`, { token });
+        assert.equal(ocMsg1.json.messages[0].text, 'INSPECT_PHONE_WIRING', 'User bubble must NOT contain injected system context');
+        const ocReport1 = JSON.parse(ocMsg1.json.messages.at(-1).text);
+        assert.deepEqual(ocReport1.mcpNames, ['agent-bridge-phone']);
+        assert.equal(ocReport1.hasPhoneRules, true);
+        assert.equal(ocReport1.hasCliFallback, false);
+        assert.equal(ocReport1.hasEnvCli, true);
+
+        // Turn 2 must NOT duplicate the injected rules block
+        seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/opencode/${ocS}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING turn2' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'opencode' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const ocMsg2 = await reqJson(port, 'GET', `/v1/sessions/opencode/${ocS}/messages`, { token });
+        const ocReport2 = JSON.parse(ocMsg2.json.messages.at(-1).text);
+        assert.equal(ocReport2.hasPhoneRules, false, 'Phone rules must only be injected once per session');
+
+        // Replay stripping for OpenCode / ACP
+        const ocReplay = await reqJson(port, 'GET', '/v1/sessions/opencode/oc_ctx_replay/messages', { token });
+        assert.equal(ocReplay.json.messages[0].text, 'User visible question', 'ACP replay must strip <agent-bridge-system-context>');
+
+        // 12b. Custom ACP (`acp_claude`): MUST also receive agent-bridge-phone MCP + rules!
+        await reqJson(port, 'POST', '/v1/engines/custom-acp', {
+          token,
+          body: { key: 'claude_phone', name: 'Claude Phone ACP', command: 'node', args: [MOCK_OPENCODE] },
+        });
+        await reqJson(port, 'POST', '/v1/engines/acp_claude_phone/start', { token, body: { cwd: workDir } });
+        const cSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'acp_claude_phone', cwd: workDir } });
+        const cSid = cSess.json.session.id;
+        seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/acp_claude_phone/${cSid}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'acp_claude_phone' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const cSnap = await reqJson(port, 'GET', `/v1/sessions/acp_claude_phone/${cSid}/messages`, { token });
+        const cReport = JSON.parse(cSnap.json.messages.at(-1).text);
+        assert.deepEqual(cReport.mcpNames, ['agent-bridge-phone'], 'Custom ACP MUST receive agent-bridge-phone MCP');
+        assert.equal(cReport.hasPhoneRules, true, 'Custom ACP MUST receive phone rules');
+        assert.equal(cReport.hasCliFallback, false);
+        await reqJson(port, 'DELETE', '/v1/engines/custom-acp/acp_claude_phone', { token });
+
+        // 12c. Custom ACP that rejects mcpServers (`--reject-mcp`): retries with [] AND injects CLI fallback rules!
+        await reqJson(port, 'POST', '/v1/engines/custom-acp', {
+          token,
+          body: { key: 'nomcp', name: 'No-MCP ACP', command: 'node', args: [MOCK_OPENCODE, '--reject-mcp'] },
+        });
+        await reqJson(port, 'POST', '/v1/engines/acp_nomcp/start', { token, body: { cwd: workDir } });
+        const nmSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'acp_nomcp', cwd: workDir } });
+        const nmSid = nmSess.json.session.id;
+        seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/acp_nomcp/${nmSid}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'acp_nomcp' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const nmSnap = await reqJson(port, 'GET', `/v1/sessions/acp_nomcp/${nmSid}/messages`, { token });
+        const nmReport = JSON.parse(nmSnap.json.messages.at(-1).text);
+        assert.deepEqual(nmReport.mcpNames, []);
+        assert.equal(nmReport.hasPhoneRules, true, 'No-MCP ACP must still receive phone rules');
+        assert.equal(nmReport.hasCliFallback, true, 'No-MCP ACP must receive CLI fallback instructions');
+        await reqJson(port, 'DELETE', '/v1/engines/custom-acp/acp_nomcp', { token });
+
+        // 12d. Codex: receives `-c mcp_servers.agent_bridge_phone...` AND `developerInstructions`
+        const cxNew = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'codex', cwd: workDir } });
+        const cxS = cxNew.json.session.id;
+        seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/codex/${cxS}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const cxSnap = await reqJson(port, 'GET', `/v1/sessions/codex/${cxS}/messages`, { token });
+        const cxReport = JSON.parse(cxSnap.json.messages.at(-1).text);
+        assert.equal(cxReport.hasMcpArg, true, 'Codex must receive -c mcp_servers.agent_bridge_phone args');
+        assert.equal(cxReport.hasDevInstructions, true, 'Codex must receive developerInstructions');
+        assert.equal(cxReport.hasPhoneRules, true, 'Codex developerInstructions must contain phone rules');
+        assert.equal(cxReport.hasEnvCli, true);
+
+        // 12e. DSH: receives env vars, CLI instructions on turn 1 only, and strips context on replay
+        const dshNew = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'dsh', cwd: workDir } });
+        const dshS = dshNew.json.session.id;
+        seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/dsh/${dshS}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const dshSnap1 = await reqJson(port, 'GET', `/v1/sessions/dsh/${dshS}/messages`, { token });
+        const dshReport1 = JSON.parse(dshSnap1.json.messages.at(-1).text);
+        assert.equal(dshReport1.hasEnvPort, true);
+        assert.equal(dshReport1.hasEnvCli, true);
+        assert.equal(dshReport1.hasPhoneRules, true, 'DSH turn 1 must receive phone rules');
+        assert.equal(dshReport1.hasCliUsage, true, 'DSH turn 1 must receive Termux CLI instructions');
+
+        seq = broker.store._globalSeq;
+        await reqJson(port, 'POST', `/v1/sessions/dsh/${dshS}/prompt`, { token, body: { text: 'INSPECT_PHONE_WIRING turn2' } });
+        await ws12.waitFor((m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'turn.end' && m.event.seq > seq);
+        const dshSnap2 = await reqJson(port, 'GET', `/v1/sessions/dsh/${dshS}/messages`, { token });
+        const dshReport2 = JSON.parse(dshSnap2.json.messages.at(-1).text);
+        assert.equal(dshReport2.hasPhoneRules, false, 'DSH turn 2 must NOT duplicate phone rules');
+
+        const dshReplay = await reqJson(port, 'GET', '/v1/sessions/dsh/dsh_ctx_replay/messages', { token });
+        assert.equal(dshReplay.json.messages[0].text, 'DSH visible question', 'DSH replay must strip <agent-bridge-system-context>');
+      } finally {
+        ws12.close();
+      }
+      console.log('PASS 12. Universal phone-control wiring (OpenCode + Custom ACP + No-MCP ACP fallback + Codex + DSH)');
+    }
+
+    console.log('\nALL 12 EXPANDED TERMUX TESTS PASSED!');
   } finally {
     await broker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

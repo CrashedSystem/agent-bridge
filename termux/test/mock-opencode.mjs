@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 // Mock OpenCode ACP server (`opencode acp`) for automated E2E tests.
+import crypto from 'node:crypto';
 import readline from 'node:readline';
 
 const rl = readline.createInterface({ input: process.stdin });
 const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n');
 
 let pendingPerm = null;
+const rejectMcp = process.argv.includes('--reject-mcp');
+let lastMcpServers = [];
 
 const MODEL_OPTIONS = [
   { value: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' },
@@ -62,7 +65,13 @@ rl.on('line', (line) => {
   if (msg.method === 'initialize') {
     send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
   } else if (msg.method === 'session/new') {
-    const sessionId = 'oc_sess_1';
+    const incomingMcp = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers : [];
+    if (rejectMcp && incomingMcp.length > 0) {
+      send({ id: msg.id, error: { code: -32602, message: 'mcpServers not supported' } });
+      return;
+    }
+    lastMcpServers = incomingMcp;
+    const sessionId = `oc_sess_${crypto.randomBytes(4).toString('hex')}`;
     send({
       id: msg.id,
       result: {
@@ -98,6 +107,12 @@ rl.on('line', (line) => {
       },
     });
   } else if (msg.method === 'session/load') {
+    const incomingMcp = Array.isArray(msg.params?.mcpServers) ? msg.params.mcpServers : [];
+    if (rejectMcp && incomingMcp.length > 0) {
+      send({ id: msg.id, error: { code: -32602, message: 'mcpServers not supported' } });
+      return;
+    }
+    lastMcpServers = incomingMcp;
     const sid = msg.params.sessionId;
     if (sid === 'oc_existing_1') {
       send({
@@ -107,6 +122,24 @@ rl.on('line', (line) => {
       send({
         method: 'session/update',
         params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Previous OpenCode answer' } } },
+      });
+    } else if (sid === 'oc_ctx_replay') {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'user_message_chunk',
+            content: {
+              type: 'text',
+              text: 'User visible question\n<agent-bridge-system-context>\n## Android 백그라운드 기기 제어 규칙\n</agent-bridge-system-context>',
+            },
+          },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Clean reply' } } },
       });
     } else if (sid === 'oc_progress_1') {
       globalThis.__ocProgressLoads = (globalThis.__ocProgressLoads || 0) + 1;
@@ -176,12 +209,27 @@ rl.on('line', (line) => {
     });
   } else if (msg.method === 'session/prompt') {
     const sid = msg.params.sessionId;
-    const text = msg.params.prompt?.[0]?.text || '';
+    const blocks = Array.isArray(msg.params.prompt) ? msg.params.prompt : [];
+    const text = blocks[0]?.text || '';
+    const joined = blocks.map((b) => b?.text || '').join('\n');
     send({
       method: 'session/update',
       params: { sessionId: sid, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning response...' } } },
     });
-    if (text.includes('NEED_APPROVAL')) {
+    if (text.includes('INSPECT_PHONE_WIRING')) {
+      const report = {
+        mcpNames: lastMcpServers.map((s) => s.name),
+        promptBlockCount: blocks.length,
+        hasPhoneRules: joined.includes('SafetyGate') && joined.includes('<agent-bridge-system-context>'),
+        hasCliFallback: joined.includes('Termux shell CLI'),
+        hasEnvCli: Boolean(process.env.AGENT_BRIDGE_PHONE_CLI),
+      };
+      send({
+        method: 'session/update',
+        params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify(report) } } },
+      });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
+    } else if (text.includes('NEED_APPROVAL')) {
       send({
         method: 'session/update',
         params: {
