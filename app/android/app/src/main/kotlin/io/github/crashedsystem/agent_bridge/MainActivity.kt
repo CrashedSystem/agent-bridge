@@ -14,6 +14,7 @@ import android.util.Base64
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import io.github.crashedsystem.agent_bridge.phone.PhoneBridge
 import java.io.ByteArrayOutputStream
 
 class MainActivity : FlutterActivity() {
@@ -26,6 +27,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private var methodChannel: MethodChannel? = null
+    private var phoneBridge: PhoneBridge? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingNotifPermResult: MethodChannel.Result? = null
     private var pendingNotifTap: Map<String, String>? = null
@@ -37,7 +39,11 @@ class MainActivity : FlutterActivity() {
 
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         methodChannel = ch
+        if (phoneBridge == null) {
+            phoneBridge = PhoneBridge(this) { methodChannel }.also { it.start() }
+        }
         ch.setMethodCallHandler { call, result ->
+            if (phoneBridge?.handleMethodCall(call, result) == true) return@setMethodCallHandler
             when (call.method) {
                 "hasAllFilesAccess" -> {
                     val ok = if (Build.VERSION.SDK_INT < 30) true else Environment.isExternalStorageManager()
@@ -251,5 +257,11 @@ class MainActivity : FlutterActivity() {
                 runOnUiThread { cb.error("read_failed", t.message, null) }
             }
         }.start()
+    }
+
+    override fun onDestroy() {
+        phoneBridge?.destroy()
+        phoneBridge = null
+        super.onDestroy()
     }
 }

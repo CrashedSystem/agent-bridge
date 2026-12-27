@@ -41,6 +41,9 @@ jobs:
           flutter pub get
           flutter analyze
           flutter test
+      - name: Run Android Kotlin unit tests
+        working-directory: app/android
+        run: ./gradlew testDebugUnitTest
       - name: Prepare consistent Android release keystore
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}

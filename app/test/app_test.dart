@@ -7,6 +7,7 @@ import 'package:agent_bridge/core/app_controller.dart';
 import 'package:agent_bridge/core/broker_boot.dart';
 import 'package:agent_bridge/core/broker_client.dart';
 import 'package:agent_bridge/core/models.dart';
+import 'package:agent_bridge/core/platform_bridge.dart';
 import 'package:agent_bridge/main.dart';
 import 'package:agent_bridge/theme/app_theme.dart';
 import 'package:agent_bridge/theme/palette.dart';
@@ -507,5 +508,43 @@ void main() {
     ];
     expect(ctrl.isStreaming, isFalse);
     expect(ctrl.hasExternalRunningTool, isTrue);
+  });
+
+  testWidgets('ChatScreen renders SafetyGate PhoneApprovalCard with allow_once, allow_turn, and cancel actions',
+      (tester) async {
+    final ctrl = AppController();
+    ctrl.bootPhase = BootPhase.ready;
+    ctrl.engines = const [
+      EngineInfo(id: 'opencode', name: 'OpenCode', priority: 1, protocol: 'acp-stdio', status: 'running', installed: true),
+    ];
+    ctrl.activeEngineId = 'opencode';
+    ctrl.activeSessionId = 's1';
+    ctrl.pendingPhoneApprovals = [
+      PhoneApprovalRequest(
+        approvalId: 'phone_apr_1',
+        action: 'tap',
+        packageName: 'com.example.shop',
+        title: '민감 동작 실행 승인',
+        detail: "앱 'com.example.shop'에서 '결제하기' 버튼을 누를까요?",
+        timeoutMs: 30000,
+        receivedAtMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    ];
+
+    await tester.pumpWidget(AgentBridgeApp(controller: ctrl));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('민감 동작 실행 승인'), findsOneWidget);
+    expect(find.text('1회 허용'), findsOneWidget);
+    expect(find.text('이번 턴 허용'), findsOneWidget);
+    expect(find.text('취소'), findsOneWidget);
+
+    await tester.tap(find.text('취소'));
+    await tester.pumpAndSettle();
+    expect(ctrl.pendingPhoneApprovals, isEmpty);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    ctrl.dispose();
   });
 }

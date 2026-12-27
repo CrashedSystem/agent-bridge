@@ -51,6 +51,10 @@ class AppController extends ChangeNotifier {
   List<SlashCommand> slashCommands = const [];
   List<PlanItem> planItems = const [];
   List<ApprovalRequest> pendingApprovals = [];
+  List<PhoneApprovalRequest> pendingPhoneApprovals = [];
+  PhoneControlStatus? phoneStatus;
+  bool phoneActionBusy = false;
+  String? lastPhoneProbeMessage;
   List<AttachmentMeta> draftAttachments = [];
   String? latestDiff;
   UsageStats? sessionUsage;
@@ -103,14 +107,85 @@ class AppController extends ChangeNotifier {
   Future<void> init() async {
     await _loadPrefs();
     platform.setNotificationTapHandler(_onNotificationTap);
+    platform.setPhoneApprovalHandlers(
+      onRequest: (req) {
+        pendingPhoneApprovals.removeWhere((p) => p.approvalId == req.approvalId);
+        pendingPhoneApprovals.add(req);
+        notifyListeners();
+      },
+      onExpired: (approvalId) {
+        pendingPhoneApprovals.removeWhere((p) => p.approvalId == approvalId);
+        notifyListeners();
+      },
+    );
     termuxInstalled = await platform.isTermuxInstalled();
     notificationPermissionGranted = await platform.hasNotificationPermission();
+    phoneStatus = await platform.getPhoneStatus();
     notifyListeners();
     await boot();
     final pendingTap = await platform.consumePendingNotificationTap();
     if (pendingTap != null && bootPhase == BootPhase.ready) {
       await _onNotificationTap(pendingTap);
     }
+  }
+
+  Future<void> refreshPhoneStatus() async {
+    phoneStatus = await platform.getPhoneStatus();
+    notifyListeners();
+  }
+
+  Future<bool> requestShizukuPermission() async {
+    phoneActionBusy = true;
+    notifyListeners();
+    try {
+      final ok = await platform.requestShizukuPermission();
+      phoneStatus = await platform.getPhoneStatus();
+      return ok;
+    } finally {
+      phoneActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> probePhoneDisplay() async {
+    phoneActionBusy = true;
+    lastPhoneProbeMessage = null;
+    notifyListeners();
+    try {
+      final res = await platform.probePhoneDisplay();
+      final ok = res['ok'] == true;
+      if (ok) {
+        final uid = res['uid'];
+        final limit = res['scopeLimit'] ?? 3;
+        lastPhoneProbeMessage = '연결 성공 · UID $uid · 최대 $limit슬롯';
+      } else {
+        lastPhoneProbeMessage = '점검 실패 · ${res['message'] ?? res['error'] ?? '알 수 없는 오류'}';
+      }
+      phoneStatus = await platform.getPhoneStatus();
+    } finally {
+      phoneActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> releasePhoneDisplays() async {
+    phoneActionBusy = true;
+    notifyListeners();
+    try {
+      await platform.releasePhoneDisplays();
+      pendingPhoneApprovals.clear();
+      phoneStatus = await platform.getPhoneStatus();
+      lastPhoneProbeMessage = '활성 가상 디스플레이를 모두 해제했습니다.';
+    } finally {
+      phoneActionBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> answerPhoneApproval(PhoneApprovalRequest req, String choice) async {
+    pendingPhoneApprovals.removeWhere((p) => p.approvalId == req.approvalId);
+    notifyListeners();
+    await platform.respondPhoneApproval(req.approvalId, choice);
   }
 
   Future<void> _loadPrefs() async {
@@ -1000,9 +1075,25 @@ class AppController extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    if (type == 'phone.invoke') {
+      final callId = msg['callId'] as String?;
+      final name = msg['name'] as String?;
+      final rawArgs = msg['args'];
+      if (callId != null && name != null) {
+        final args = rawArgs is Map ? rawArgs.cast<String, Object?>() : const <String, Object?>{};
+        unawaited(_handlePhoneInvoke(callId, name, args));
+      }
+      return;
+    }
     if (type == 'event' && msg['event'] is Map) {
       _applyEvent((msg['event'] as Map).cast<String, Object?>());
     }
+  }
+
+  Future<void> _handlePhoneInvoke(String callId, String name, Map<String, Object?> args) async {
+    final res = await platform.invokePhoneTool(name, args);
+    _client?.sendPhoneResult(callId, res);
+    unawaited(refreshPhoneStatus());
   }
 
   void _applyEvent(Map<String, Object?> ev) {

@@ -13,8 +13,9 @@ import { EngineManager } from './engine-manager.mjs';
 import { AttachmentStore } from './attachments.mjs';
 import { listDirectory, readWorkspaceFile, searchWorkspaceFiles } from './workspace.mjs';
 import { runShellCommand } from './terminal.mjs';
+import { FIXED_PHONE_TOOLS, PHONE_AGENT_PROMPT } from './phone-mcp.mjs';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.3';
 const DEFAULT_PORT = Number(process.env.AGENT_BRIDGE_PORT || 18791);
 const DEFAULT_RUNDIR = process.env.AGENT_BRIDGE_RUNDIR || path.join(os.homedir(), '.agent-bridge');
 
@@ -102,12 +103,42 @@ export async function startBroker({
   persistState = true,
 } = {}) {
   let token = explicitToken || loadOrCreateToken(rundir);
+  let boundPort = port;
   const store = new SessionStore();
   const engines = new EngineManager(store, rundir);
   const attachments = new AttachmentStore(rundir);
   const wsClients = new Set();
+  const phonePending = new Map(); // callId -> { resolve, timer, client }
   const startedAt = Date.now();
   const instanceId = crypto.randomUUID();
+
+  const invokePhoneTool = (name, args) => {
+    const activeClient = Array.from(wsClients)
+      .reverse()
+      .find((c) => !c.closed && !c.socket.destroyed);
+    if (!activeClient) {
+      return Promise.resolve({
+        ok: false,
+        error: 'client_disconnected',
+        text: 'Android Agent Bridge 앱이 연결되어 있지 않아 백그라운드 기기 제어 도구를 실행할 수 없습니다.',
+        handoffRequired: true,
+      });
+    }
+    const callId = `ph_${crypto.randomUUID()}`;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        phonePending.delete(callId);
+        resolve({
+          ok: false,
+          error: 'timeout',
+          text: '기기 제어 응답 시간이 초과되었습니다. 자동 재시도하지 말고 screen()으로 상태를 확인하세요.',
+        });
+      }, 60_000);
+      timer.unref?.();
+      phonePending.set(callId, { resolve, timer, client: activeClient });
+      activeClient.sendJson({ type: 'phone.invoke', callId, name, args: args || {} });
+    });
+  };
 
   const checkAuth = (req) => {
     const auth = req.headers.authorization || '';
@@ -162,6 +193,7 @@ export async function startBroker({
 
       if (method === 'POST' && pathname === '/v1/token/rotate') {
         token = crypto.randomBytes(32).toString('hex');
+        engines.setBrokerAuth({ port: boundPort, token });
         if (persistState) {
           ensureDir(rundir);
           const tokPath = path.join(rundir, 'token');
@@ -201,6 +233,24 @@ export async function startBroker({
       if (method === 'POST' && pathname === '/v1/terminal/exec') {
         const body = await readJsonBody(req);
         const result = await runShellCommand(body);
+        return sendJson(res, 200, result);
+      }
+
+      // Android background virtual display AI tool bridge (Shizuku + VirtualDisplay)
+      if (method === 'GET' && pathname === '/v1/phone/tools') {
+        return sendJson(res, 200, {
+          tools: FIXED_PHONE_TOOLS,
+          systemPrompt: PHONE_AGENT_PROMPT,
+          clientConnected: Array.from(wsClients).some((c) => !c.closed),
+        });
+      }
+      if (method === 'POST' && pathname === '/v1/phone/invoke') {
+        const body = await readJsonBody(req);
+        const name = String(body.name || '').trim();
+        if (!name) {
+          return sendJson(res, 400, { error: { code: 'bad-request', message: 'tool name required' } });
+        }
+        const result = await invokePhoneTool(name, body.args || {});
         return sendJson(res, 200, result);
       }
 
@@ -381,11 +431,30 @@ export async function startBroker({
             client.sendJson({ type: 'event', event: ev });
           }
         }
+      } else if (msg.type === 'phone.result' && msg.callId) {
+        const entry = phonePending.get(msg.callId);
+        if (entry) {
+          phonePending.delete(msg.callId);
+          clearTimeout(entry.timer);
+          entry.resolve(msg.result || { ok: false, text: 'Empty phone tool result' });
+        }
       }
     });
 
     client.on('close', () => {
       wsClients.delete(client);
+      for (const [cid, entry] of phonePending.entries()) {
+        if (entry.client === client) {
+          phonePending.delete(cid);
+          clearTimeout(entry.timer);
+          entry.resolve({
+            ok: false,
+            error: 'client_disconnected',
+            text: 'Android 앱 연결이 끊겼습니다. 자동 재시도하지 말고 연결 복구 후 screen()으로 상태를 확인하세요.',
+            handoffRequired: true,
+          });
+        }
+      }
     });
   });
 
@@ -414,6 +483,8 @@ export async function startBroker({
       throw err;
     }
   }
+  boundPort = actualPort;
+  engines.setBrokerAuth({ port: actualPort, token });
 
   if (persistState) {
     saveState(rundir, {
@@ -431,7 +502,9 @@ export async function startBroker({
     for (const c of wsClients) c.close(1001, 'shutdown');
     wsClients.clear();
     await engines.stopAll();
-    await new Promise((resolve) => server.close(() => resolve()));
+    const closed = new Promise((resolve) => server.close(() => resolve()));
+    server.closeAllConnections?.();
+    await closed;
     if (persistState) {
       try {
         const cur = readState(rundir);

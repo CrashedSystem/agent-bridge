@@ -26,11 +26,19 @@ export class EngineManager {
     this.logs = new Map();
     this.adapters = new Map();
     this.customRegistry = new CustomAcpRegistry(rundir);
+    this.brokerAuth = null;
 
     this._registerBuiltin(OpenCodeAdapter, 'opencode');
     this._registerBuiltin(CodexAdapter, 'codex');
     this._registerBuiltin(DshAdapter, 'dsh');
     this._loadCustomAdapters();
+  }
+
+  setBrokerAuth(auth) {
+    this.brokerAuth = auth;
+    for (const adapter of this.adapters.values()) {
+      adapter.brokerAuth = auth;
+    }
   }
 
   _makeLogger(id) {
@@ -45,6 +53,7 @@ export class EngineManager {
 
   _registerBuiltin(AdapterClass, id) {
     const adapter = new AdapterClass({ store: this.store, log: this._makeLogger(id) });
+    adapter.brokerAuth = this.brokerAuth;
     this.adapters.set(adapter.id, adapter);
   }
 
@@ -65,6 +74,7 @@ export class EngineManager {
       store: this.store,
       log: this._makeLogger(spec.id),
     });
+    adapter.brokerAuth = this.brokerAuth;
     this.adapters.set(spec.id, adapter);
     return adapter;
   }

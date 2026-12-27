@@ -23,6 +23,7 @@ export class WsClient extends EventEmitter {
 
     socket.setNoDelay(true);
     socket.on('data', (chunk) => this._onData(chunk));
+    socket.on('end', () => this._markClosed(1000, 'eof'));
     socket.on('close', () => this._markClosed(1006, 'closed'));
     socket.on('error', () => this._markClosed(1006, 'error'));
   }

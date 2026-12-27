@@ -130,6 +130,17 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 ),
                 const SizedBox(height: 18),
 
+                // ── Shizuku Background Device Control Section ──────────────
+                _sectionTitle(context, '백그라운드 기기 제어 (Shizuku)'),
+                const SizedBox(height: 8),
+                GlassSurface(
+                  tier: GlassTier.card,
+                  borderRadius: BorderRadius.circular(18),
+                  padding: const EdgeInsets.all(14),
+                  child: _shizukuSection(context, ctrl),
+                ),
+                const SizedBox(height: 18),
+
                 // ── Appearance Section ────────────────────────────────────
                 _sectionTitle(context, '화면 스타일'),
                 const SizedBox(height: 8),
@@ -340,6 +351,115 @@ class _SettingsSheetState extends State<SettingsSheet> {
           ),
         );
       },
+    );
+  }
+
+  Widget _shizukuSection(BuildContext context, AppController ctrl) {
+    final ext = MistThemeExt.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final st = ctrl.phoneStatus;
+    final statusColor = st == null
+        ? ext.faint
+        : st.ready
+            ? ext.ok
+            : st.binderAlive
+                ? ext.warn
+                : ext.faint;
+    final badgeText = st == null
+        ? '확인 중'
+        : !st.android14Supported
+            ? 'API ${st.sdkInt} 미지원'
+            : st.ready
+                ? (st.serviceBound ? '연결됨' : '준비됨')
+                : st.binderAlive
+                    ? '권한 필요'
+                    : '미실행';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(color: statusColor, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                st?.suiDetected == true ? 'Sui · 가상 디스플레이' : 'Shizuku · 가상 디스플레이',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurface),
+              ),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+              decoration: ShapeDecoration(
+                color: statusColor.withValues(alpha: 0.14),
+                shape: const StadiumBorder(),
+              ),
+              child: Text(
+                badgeText,
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: statusColor),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Text(
+          st?.detail ?? 'Android 14+ 기기에서 Shizuku 권한을 허용하면 메인 화면 방해 없이 AI가 백그라운드 앱을 조작할 수 있습니다.',
+          style: TextStyle(fontSize: 12, color: ext.faint, height: 1.4),
+        ),
+        if (ctrl.lastPhoneProbeMessage != null) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: ShapeDecoration(
+              color: ext.codeFill,
+              shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(10)),
+            ),
+            child: Text(
+              ctrl.lastPhoneProbeMessage!,
+              style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: scheme.onSurface),
+            ),
+          ),
+        ],
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            if (st != null && st.binderAlive && !st.permissionGranted)
+              FilledButton.icon(
+                icon: const Icon(Icons.verified_user_outlined, size: 16),
+                label: const Text('Shizuku 권한 허용'),
+                onPressed: ctrl.phoneActionBusy ? null : () => ctrl.requestShizukuPermission(),
+              ),
+            OutlinedButton.icon(
+              icon: ctrl.phoneActionBusy
+                  ? SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    )
+                  : const Icon(Icons.radar_rounded, size: 16),
+              label: const Text('연결 점검 (probe)'),
+              onPressed: ctrl.phoneActionBusy ? null : () => ctrl.probePhoneDisplay(),
+            ),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.refresh_rounded, size: 16),
+              label: const Text('상태 새로고침'),
+              onPressed: ctrl.phoneActionBusy ? null : () => ctrl.refreshPhoneStatus(),
+            ),
+            if (st != null && (st.serviceBound || st.activeOwners > 0))
+              OutlinedButton.icon(
+                icon: Icon(Icons.stop_circle_outlined, size: 16, color: ext.err),
+                label: Text('디스플레이 해제', style: TextStyle(color: ext.err)),
+                onPressed: ctrl.phoneActionBusy ? null : () => ctrl.releasePhoneDisplays(),
+              ),
+          ],
+        ),
+      ],
     );
   }
 

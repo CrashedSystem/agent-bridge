@@ -445,6 +445,16 @@ class BrokerClient {
     }
   }
 
+  void sendPhoneResult(String callId, Map<String, Object?> result) {
+    final ws = _ws;
+    if (ws == null || ws.readyState != WebSocket.open) return;
+    ws.add(jsonEncode({
+      'type': 'phone.result',
+      'callId': callId,
+      'result': result,
+    }));
+  }
+
   void _sendSubscribe() {
     final ws = _ws;
     if (ws == null || ws.readyState != WebSocket.open) return;

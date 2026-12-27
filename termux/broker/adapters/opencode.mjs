@@ -6,10 +6,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { StdioJsonRpc } from '../jsonrpc.mjs';
 
 const execFileAsync = promisify(execFile);
+const PHONE_MCP_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../phone-mcp.mjs');
 
 function extractText(content) {
   if (!content) return '';
@@ -302,13 +304,32 @@ export class OpenCodeAdapter {
     }
   }
 
+  _phoneMcpServers() {
+    if (this.id !== 'opencode' || process.env.AGENT_BRIDGE_PHONE_MCP === '0') return [];
+    if (!this.brokerAuth?.port || !this.brokerAuth?.token) return [];
+    return [
+      {
+        name: 'agent-bridge-phone',
+        command: process.execPath,
+        args: [PHONE_MCP_PATH],
+        env: [
+          { name: 'AGENT_BRIDGE_PORT', value: String(this.brokerAuth.port) },
+          { name: 'AGENT_BRIDGE_TOKEN', value: String(this.brokerAuth.token) },
+        ],
+      },
+    ];
+  }
+
   async createSession({ cwd, model } = {}) {
     await this.ensureRunning();
     const targetCwd = cwd || this.defaultCwd;
-    const res = await this.rpc.request('session/new', {
-      cwd: targetCwd,
-      mcpServers: [],
-    });
+    const mcpServers = this._phoneMcpServers();
+    let res;
+    try {
+      res = await this.rpc.request('session/new', { cwd: targetCwd, mcpServers });
+    } catch {
+      res = await this.rpc.request('session/new', { cwd: targetCwd, mcpServers: [] });
+    }
     const sessionId = res?.sessionId || `oc_${crypto.randomUUID()}`;
     this._loadedSessions.add(sessionId);
     this._lastLoadedAt.set(sessionId, Date.now());
@@ -470,11 +491,23 @@ export class OpenCodeAdapter {
     const buf = [];
     this._replayBuffers.set(sessionId, buf);
     try {
-      const res = await this.rpc.request(
-        'session/load',
-        { sessionId, cwd: cwd || this.defaultCwd, mcpServers: [] },
-        { timeoutMs: 15_000 },
-      );
+      const mcpServers = this._phoneMcpServers();
+      let res;
+      try {
+        res = await this.rpc.request(
+          'session/load',
+          { sessionId, cwd: cwd || this.defaultCwd, mcpServers },
+          { timeoutMs: 15_000 },
+        );
+      } catch (err) {
+        if (mcpServers.length === 0) throw err;
+        buf.length = 0;
+        res = await this.rpc.request(
+          'session/load',
+          { sessionId, cwd: cwd || this.defaultCwd, mcpServers: [] },
+          { timeoutMs: 15_000 },
+        );
+      }
       this._loadedSessions.add(sessionId);
       const sessionModels = sessionModelsFromResult(res);
       if (sessionModels && sessionModels.models.length > 0) {

@@ -1,4 +1,3 @@
-import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// Shared Mist Glass motion tokens and physics-driven primitives.
@@ -151,7 +150,7 @@ class _MistCollapsibleState extends State<MistCollapsible>
     return ClipRect(
       child: SizeTransition(
         sizeFactor: _sizeAnim,
-        axisAlignment: -1.0,
+        alignment: AlignmentDirectional.topCenter,
         child: FadeTransition(
           opacity: _fadeAnim,
           child: widget.child,
@@ -266,7 +265,7 @@ class _MistRevealState extends State<MistReveal>
         clipBehavior: Clip.none,
         child: SizeTransition(
           sizeFactor: _curve,
-          axisAlignment: widget.alignment.y,
+          alignment: widget.alignment,
           child: result,
         ),
       );

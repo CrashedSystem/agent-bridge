@@ -143,7 +143,7 @@ function connectWs(port, token, extraHeaders = {}) {
         });
       };
 
-      resolve({ socket, messages, send, waitFor, close: () => socket.end() });
+      resolve({ socket, messages, send, waitFor, close: () => socket.destroy() });
     });
     req.on('response', (res) => reject(Object.assign(new Error(`HTTP ${res.statusCode}`), { status: res.statusCode })));
     req.on('error', reject);
@@ -598,7 +598,82 @@ async function run() {
       console.log('PASS 10. OpenCode replay titles, paragraph breaks, force refresh, and turn.end tool settling');
     }
 
-    console.log('\nALL 10 EXPANDED TERMUX TESTS PASSED!');
+    // 11. Phone-control MCP server (10 fixed tools) + broker WS phone.invoke / phone.result bridge
+    {
+      const phoneToolsRes = await reqJson(port, 'GET', '/v1/phone/tools', { token });
+      assert.equal(phoneToolsRes.status, 200);
+      assert.deepEqual(
+        phoneToolsRes.json.tools.map((t) => t.name),
+        ['apps', 'open', 'screen', 'tap', 'type', 'scroll', 'key', 'run', 'tap_xy', 'handoff'],
+      );
+      assert.match(phoneToolsRes.json.systemPrompt, /SafetyGate/);
+
+      // Connect a mock Android app WS client that responds to phone.invoke
+      const phoneWs = await connectWs(port, token);
+      await phoneWs.waitFor((m) => m.type === 'ready');
+      phoneWs.waitFor((m) => m.type === 'phone.invoke').then((reqMsg) => {
+        phoneWs.send({
+          type: 'phone.result',
+          callId: reqMsg.callId,
+          result: {
+            ok: true,
+            screen: 'b1',
+            text: '화면 b1 · Notes · 세로 · 키보드 숨김 · 총 1개 항목\n본문\n [1] 버튼 새 메모',
+          },
+        });
+      });
+
+      // Spawn local stdio MCP server phone-mcp.mjs and run initialize -> tools/list -> tools/call
+      const mcpPath = path.resolve(__dirname, '../broker/phone-mcp.mjs');
+      const mcpProc = spawn('node', [mcpPath], {
+        env: { ...process.env, AGENT_BRIDGE_PORT: String(port), AGENT_BRIDGE_TOKEN: token },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const mcpLines = [];
+      let mcpBuf = '';
+      mcpProc.stdout.setEncoding('utf8');
+      mcpProc.stdout.on('data', (chunk) => {
+        mcpBuf += chunk;
+        const parts = mcpBuf.split('\n');
+        mcpBuf = parts.pop();
+        for (const p of parts) if (p.trim()) mcpLines.push(JSON.parse(p));
+      });
+      const waitMcpId = async (id) => {
+        for (let i = 0; i < 100; i++) {
+          const hit = mcpLines.find((m) => m.id === id);
+          if (hit) return hit;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        throw new Error(`MCP response timeout for id=${id}`);
+      };
+      try {
+        mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+        const initRes = await waitMcpId(1);
+        assert.equal(initRes.result.serverInfo.name, 'agent-bridge-phone');
+
+        mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
+        const listRes = await waitMcpId(2);
+        assert.equal(listRes.result.tools.length, 10);
+
+        mcpProc.stdin.write(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'screen', arguments: { background: true } },
+          }) + '\n',
+        );
+        const callRes = await waitMcpId(3);
+        assert.equal(callRes.result.isError, false);
+        assert.match(callRes.result.content[0].text, /화면 b1 · Notes/);
+      } finally {
+        mcpProc.kill('SIGTERM');
+        phoneWs.close();
+      }
+      console.log('PASS 11. Phone-control MCP server (10 fixed tools) + WS phone.invoke/phone.result E2E');
+    }
+
+    console.log('\nALL 11 EXPANDED TERMUX TESTS PASSED!');
   } finally {
     await broker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

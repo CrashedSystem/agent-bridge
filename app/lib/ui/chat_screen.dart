@@ -16,6 +16,7 @@ import 'widgets/approval_card.dart';
 import 'widgets/glass_bar.dart';
 import 'widgets/markdown_view.dart';
 import 'widgets/mist_motion.dart';
+import 'widgets/phone_approval_card.dart';
 import 'widgets/plan_card.dart';
 import 'widgets/thinking_card.dart';
 import 'widgets/tool_card.dart';
@@ -647,6 +648,12 @@ class _ChatScreenState extends State<ChatScreen> {
                               key: ValueKey('apr_${apr.approvalId}'),
                               request: apr,
                               onDecision: (d) => ctrl.answerApproval(apr, d),
+                            ),
+                          for (final phoneApr in ctrl.pendingPhoneApprovals)
+                            PhoneApprovalCard(
+                              key: ValueKey('phone_apr_${phoneApr.approvalId}'),
+                              request: phoneApr,
+                              onChoice: (c) => ctrl.answerPhoneApproval(phoneApr, c),
                             ),
                           MistReveal(
                             visible: _mentionResults.isNotEmpty,

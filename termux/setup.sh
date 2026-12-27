@@ -43,6 +43,7 @@ FILES=(
   "broker/attachments.mjs"
   "broker/custom-acp.mjs"
   "broker/terminal.mjs"
+  "broker/phone-mcp.mjs"
   "broker/adapters/opencode.mjs"
   "broker/adapters/codex.mjs"
   "broker/adapters/dsh.mjs"
@@ -62,7 +63,7 @@ else
   say "Installed broker & keeper into $DEST"
 fi
 
-chmod 700 "$DEST/agent-keeper" "$DEST/broker/server.mjs"
+chmod 700 "$DEST/agent-keeper" "$DEST/broker/server.mjs" "$DEST/broker/phone-mcp.mjs"
 
 # 3. Check shared storage access
 SHARED_OK=0
