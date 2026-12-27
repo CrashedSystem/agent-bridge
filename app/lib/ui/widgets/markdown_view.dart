@@ -32,74 +32,77 @@ class FastMarkdownView extends StatelessWidget {
     final ext = MistThemeExt.of(context);
 
     if (block.kind == _BlockKind.code) {
+      final codeShape = RoundedSuperellipseBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: ext.hairline, width: 0.65),
+      );
       return Container(
         width: double.infinity,
-        decoration: BoxDecoration(
-          color: ext.codeFill,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: ext.hairline, width: 0.8),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-              decoration: BoxDecoration(
-                border: Border(bottom: BorderSide(color: ext.hairline, width: 0.6)),
-              ),
-              child: Row(
-                children: [
-                  Text(
-                    block.lang.isEmpty ? 'code' : block.lang,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: ext.faint,
-                      fontFamily: 'monospace',
-                    ),
-                  ),
-                  const Spacer(),
-                  InkWell(
-                    borderRadius: BorderRadius.circular(6),
-                    onTap: () {
-                      Clipboard.setData(ClipboardData(text: block.content));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('코드 복사됨'),
-                          duration: Duration(milliseconds: 1100),
-                          behavior: SnackBarBehavior.floating,
-                        ),
-                      );
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.copy_rounded, size: 13, color: ext.muted),
-                          const SizedBox(width: 4),
-                          Text('복사', style: TextStyle(fontSize: 11, color: ext.muted)),
-                        ],
+        decoration: ShapeDecoration(color: ext.codeFill, shape: codeShape),
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                decoration: BoxDecoration(
+                  border: Border(bottom: BorderSide(color: ext.hairline, width: 0.6)),
+                ),
+                child: Row(
+                  children: [
+                    Text(
+                      block.lang.isEmpty ? 'code' : block.lang,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: ext.faint,
+                        fontFamily: 'monospace',
                       ),
                     ),
-                  ),
-                ],
-              ),
-            ),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.all(12),
-              child: SelectableText(
-                block.content,
-                style: TextStyle(
-                  fontFamily: 'monospace',
-                  fontSize: 12.5,
-                  height: 1.45,
-                  color: theme.colorScheme.onSurface,
+                    const Spacer(),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () {
+                        Clipboard.setData(ClipboardData(text: block.content));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('코드 복사됨'),
+                            duration: Duration(milliseconds: 1100),
+                            behavior: SnackBarBehavior.floating,
+                          ),
+                        );
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.copy_rounded, size: 13, color: ext.muted),
+                            const SizedBox(width: 4),
+                            Text('복사', style: TextStyle(fontSize: 11, color: ext.muted)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ),
-          ],
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.all(12),
+                child: SelectableText(
+                  block.content,
+                  style: TextStyle(
+                    fontFamily: 'monospace',
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       );
     }
@@ -107,36 +110,39 @@ class FastMarkdownView extends StatelessWidget {
     if (block.kind == _BlockKind.table && block.tableRows != null && block.tableRows!.isNotEmpty) {
       final rows = block.tableRows!;
       final colCount = rows.map((r) => r.length).reduce((a, b) => a > b ? a : b);
+      final tableShape = RoundedSuperellipseBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: ext.hairline, width: 0.65),
+      );
       return SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Container(
-          decoration: BoxDecoration(
-            color: ext.cardFill,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: ext.hairline, width: 0.8),
-          ),
-          child: Table(
-            defaultColumnWidth: const IntrinsicColumnWidth(),
-            border: TableBorder.symmetric(inside: BorderSide(color: ext.hairline, width: 0.6)),
-            children: [
-              for (int r = 0; r < rows.length; r++)
-                TableRow(
-                  decoration: r == 0 ? BoxDecoration(color: ext.codeFill) : null,
-                  children: [
-                    for (int c = 0; c < colCount; c++)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                        child: Text(
-                          c < rows[r].length ? rows[r][c] : '',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            fontWeight: r == 0 ? FontWeight.w700 : FontWeight.w400,
+          decoration: ShapeDecoration(color: ext.cardFill, shape: tableShape),
+          child: ClipRSuperellipse(
+            borderRadius: BorderRadius.circular(16),
+            child: Table(
+              defaultColumnWidth: const IntrinsicColumnWidth(),
+              border: TableBorder.symmetric(inside: BorderSide(color: ext.hairline, width: 0.6)),
+              children: [
+                for (int r = 0; r < rows.length; r++)
+                  TableRow(
+                    decoration: r == 0 ? BoxDecoration(color: ext.codeFill) : null,
+                    children: [
+                      for (int c = 0; c < colCount; c++)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                          child: Text(
+                            c < rows[r].length ? rows[r][c] : '',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: r == 0 ? FontWeight.w700 : FontWeight.w400,
+                            ),
                           ),
                         ),
-                      ),
-                  ],
-                ),
-            ],
+                    ],
+                  ),
+              ],
+            ),
           ),
         ),
       );
@@ -168,13 +174,31 @@ class FastMarkdownView extends StatelessWidget {
     if (line.startsWith('> ')) {
       return Container(
         margin: const EdgeInsets.symmetric(vertical: 2),
-        padding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
-        decoration: BoxDecoration(
-          border: Border(left: BorderSide(color: theme.colorScheme.primary.withValues(alpha: 0.6), width: 3)),
-          color: ext.codeFill.withValues(alpha: 0.5),
-          borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
+        padding: const EdgeInsets.fromLTRB(12, 7, 10, 7),
+        decoration: ShapeDecoration(
+          color: ext.codeFill.withValues(alpha: 0.55),
+          shape: RoundedSuperellipseBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: ext.hairline, width: 0.6),
+          ),
         ),
-        child: SelectableText.rich(_inlineSpans(line.substring(2), baseStyle.copyWith(color: ext.muted), ext)),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 3,
+              height: 18,
+              margin: const EdgeInsets.only(top: 2, right: 9),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.primary.withValues(alpha: 0.65),
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+            Expanded(
+              child: SelectableText.rich(_inlineSpans(line.substring(2), baseStyle.copyWith(color: ext.muted), ext)),
+            ),
+          ],
+        ),
       );
     }
     if (line.startsWith('### ')) {

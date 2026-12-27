@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-// Mock DSH web server (`dsh web`) implementing cookie login, /api/* RPC, and /api/remote.mux WS.
+// Mock DSH web server (`dsh web`) implementing cookie login, /api/* RPC,
+// /api/remote.mux WS with real wrapped session/follow frames, fragmented WS frames,
+// models/catalog, session/selectModel, workspace/archiveSession, session/fork,
+// and real $events waterfall approval/request + $events/result.
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { acceptWebSocket } from '../broker/ws.mjs';
@@ -8,8 +11,50 @@ const launchToken = crypto.randomBytes(16).toString('hex');
 const cookieName = 'dsh-auth-mock';
 const cookieVal = 'v1.mock.sig';
 const sessions = new Map();
-const followStreams = new Map(); // sessionId -> { ws, streamId }
+const archivedSessionIds = new Set();
+const followStreams = new Map(); // sessionId -> { ws, streamId, assistantStream }
 let eventsClient = null;
+let pendingApproval = null;
+let seqCounter = 10;
+let forkCounter = 0;
+
+function sendFragmentedJson(ws, obj, parts = 3) {
+  const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+  const step = Math.max(1, Math.ceil(payload.length / parts));
+  const chunks = [];
+  for (let off = 0; off < payload.length; off += step) {
+    chunks.push(payload.subarray(off, Math.min(off + step, payload.length)));
+  }
+  for (let i = 0; i < chunks.length; i++) {
+    const fin = i === chunks.length - 1 ? 0x80 : 0x00;
+    const opcode = i === 0 ? 0x1 : 0x0;
+    const part = chunks[i];
+    let hdr;
+    if (part.length < 126) {
+      hdr = Buffer.from([fin | opcode, part.length]);
+    } else {
+      hdr = Buffer.alloc(4);
+      hdr[0] = fin | opcode;
+      hdr[1] = 126;
+      hdr.writeUInt16BE(part.length, 2);
+    }
+    ws.socket.write(Buffer.concat([hdr, part]));
+    // Interleave a WS ping control frame between fragments to exercise RFC 6455 §5.4
+    if (i === 0 && chunks.length > 1) {
+      ws.socket.write(Buffer.from([0x89, 0x02, 0x68, 0x69]));
+    }
+  }
+}
+
+function rpcOk(res, value) {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ result: { ok: true, value } }));
+}
+
+function rpcErr(res, code, message) {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({ result: { ok: false, error: { code, message } } }));
+}
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1');
@@ -36,13 +81,79 @@ const server = http.createServer(async (req, res) => {
     const ep = u.pathname.slice(5);
     const args = body.payload?.args || {};
 
+    if (ep === 'models/catalog' || ep === 'session/modelCatalog') {
+      return rpcOk(res, {
+        default: { provider: 'deepseek-official', model: 'deepseek-chat' },
+        routableProviders: ['deepseek-official'],
+        groups: [
+          {
+            id: 'deepseek-official',
+            name: 'DeepSeek',
+            models: [
+              { id: 'deepseek-chat', name: 'DeepSeek Chat' },
+              { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+            ],
+          },
+        ],
+        failures: [],
+      });
+    }
+
+    if (ep === 'session/selectModel') {
+      const r = args.request || {};
+      if (!r.sessionId || !r.provider || !r.model) {
+        return rpcErr(res, 'gateway/arguments-invalid', 'sessionId, provider, and model are required');
+      }
+      const existing = sessions.get(r.sessionId);
+      if (existing) existing.model = { provider: r.provider, model: r.model };
+      return rpcOk(res, {
+        selected: { provider: r.provider, model: r.model },
+        defaultSave: { status: 'saved' },
+      });
+    }
+
     if (ep === 'session/create') {
       const id = `dsh_s_${sessions.size + 1}`;
-      sessions.set(id, { sessionId: id, projections: { values: { title: 'DSH Chat' } }, updatedAt: Date.now() });
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: { sessionId: id } } }));
-      return;
+      sessions.set(id, {
+        sessionId: id,
+        cwd: args.request?.cwd || '/tmp',
+        projections: { values: { title: 'DSH Chat' } },
+        updatedAt: Date.now(),
+      });
+      return rpcOk(res, { sessionId: id });
     }
+
+    if (ep === 'session/fork') {
+      const origId = args.request?.sessionId;
+      if (!origId) return rpcErr(res, 'gateway/arguments-invalid', 'sessionId required');
+      const id = `dsh_fork_${++forkCounter}`;
+      sessions.set(id, {
+        sessionId: id,
+        cwd: sessions.get(origId)?.cwd || '/tmp',
+        projections: { values: { title: 'Forked DSH Chat' } },
+        updatedAt: Date.now(),
+      });
+      return rpcOk(res, { sessionId: id });
+    }
+
+    if (ep === 'workspace/archiveSession') {
+      const r = args.request || {};
+      if (!r.sessionId || r.stopActivity !== true) {
+        return rpcErr(res, 'gateway/arguments-invalid', 'sessionId and stopActivity:true required');
+      }
+      archivedSessionIds.add(r.sessionId);
+      sessions.delete(r.sessionId);
+      return rpcOk(res, { archivedSessionIds: Array.from(archivedSessionIds) });
+    }
+
+    if (ep === 'session/rename') {
+      const r = args.request || {};
+      if (r.sessionId && sessions.has(r.sessionId)) {
+        sessions.get(r.sessionId).projections.values.title = r.title;
+      }
+      return rpcOk(res, { title: r.title });
+    }
+
     if (ep === 'session/list') {
       const items = [
         {
@@ -53,47 +164,285 @@ const server = http.createServer(async (req, res) => {
         },
         ...Array.from(sessions.values()),
       ];
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: { items } } }));
-      return;
+      return rpcOk(res, { items });
     }
+
     if (ep === 'session/projections') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: { asOfSeq: 4, values: { title: 'Existing DSH Chat' } } } }));
-      return;
+      return rpcOk(res, { asOfSeq: 4, values: { title: 'Existing DSH Chat' } });
     }
+
     if (ep === 'session/page') {
       const sid = args.request?.address?.sessionId || args.request?.sessionId;
       const records =
         sid === 'dsh_existing_1'
           ? [
-              { event: { seq: 1, time: Date.now() - 46000, type: 'user/message', data: { id: 'du1', content: [{ type: 'text', text: 'Previous DSH question' }] } } },
-              { event: { seq: 2, time: Date.now() - 45000, type: 'assistant/message', data: { message: { id: 'da1', content: [{ type: 'text', text: 'Previous DSH answer' }] } } } },
+              {
+                event: {
+                  seq: 1,
+                  time: Date.now() - 46000,
+                  type: 'user/message',
+                  data: { id: 'du1', source: { kind: 'user' }, content: [{ type: 'text', text: 'Previous DSH question' }] },
+                },
+              },
+              {
+                event: {
+                  seq: 2,
+                  time: Date.now() - 45000,
+                  type: 'assistant/message',
+                  data: { message: { id: 'da1', role: 'assistant', content: [{ type: 'text', text: 'Previous DSH answer' }] } },
+                },
+              },
             ]
           : [];
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: { records, hasMore: false } } }));
-      return;
+      return rpcOk(res, { records, hasMore: false });
     }
+
     if (ep === 'session/prompt') {
       const sid = args.request.sessionId;
       const text = args.request.content?.[0]?.text || '';
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: { accepted: true } } }));
+      rpcOk(res, { accepted: true });
 
       const sub = followStreams.get(sid);
       if (sub) {
-        sub.ws.sendJson({ type: 'item', streamId: sub.streamId, value: { type: 'turn/start', turnId: 'dsh_t1' } });
-        sub.ws.sendJson({ type: 'item', streamId: sub.streamId, value: { type: 'chunk', part: { kind: 'reasoning', delta: 'DSH thinking...' } } });
-        sub.ws.sendJson({ type: 'item', streamId: sub.streamId, value: { type: 'chunk', part: { kind: 'text', delta: `DSH answer: ${text}` } } });
-        sub.ws.sendJson({ type: 'item', streamId: sub.streamId, value: { type: 'turn/end', reason: 'stop' } });
+        const turnStartSeq = ++seqCounter;
+        sub.ws.sendJson({
+          type: 'item',
+          streamId: sub.streamId,
+          value: { type: 'event', event: { seq: turnStartSeq, time: Date.now(), type: 'turn/start', data: { turn: 1 } } },
+        });
+        if (sub.assistantStream) {
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'assistant-stream',
+              frame: { type: 'start', attemptId: 'att_1', revision: 1, turn: 1, step: 1, startedAfterSeq: turnStartSeq },
+            },
+          });
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'assistant-stream',
+              frame: {
+                type: 'chunk',
+                attemptId: 'att_1',
+                revision: 2,
+                index: 0,
+                time: Date.now(),
+                chunk: { type: 'reasoning-delta', index: 0, text: 'DSH thinking...' },
+              },
+            },
+          });
+        }
+
+        if (text.includes('NEED_APPROVAL') && eventsClient) {
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'event',
+              event: {
+                seq: ++seqCounter,
+                time: Date.now(),
+                type: 'tool/call',
+                data: { turn: 1, step: 1, callId: 'dsh_tc_1', name: 'bash', arguments: '{"command":"echo hi"}' },
+              },
+            },
+          });
+          pendingApproval = { eventId: 'evt_apr_1', sid, text };
+          eventsClient.ws.sendJson({
+            type: 'item',
+            streamId: eventsClient.streamId,
+            value: {
+              type: 'waterfall',
+              event: 'approval/request',
+              eventId: 'evt_apr_1',
+              agentId: sid,
+              request: {
+                toolName: 'bash',
+                callId: 'dsh_tc_1',
+                reason: 'Run echo hi',
+                displayReason: { en: 'Allow bash to run echo hi?' },
+              },
+            },
+          });
+          return;
+        }
+
+        const answer = `DSH answer: ${text}`;
+        if (sub.assistantStream) {
+          // Deliver the live text-delta frame as multi-fragment RFC 6455 WS frames
+          sendFragmentedJson(sub.ws, {
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'assistant-stream',
+              frame: {
+                type: 'chunk',
+                attemptId: 'att_1',
+                revision: 3,
+                index: 1,
+                time: Date.now(),
+                chunk: { type: 'text-delta', index: 1, text: answer },
+              },
+            },
+          });
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'assistant-stream',
+              frame: {
+                type: 'end',
+                attemptId: 'att_1',
+                revision: 4,
+                index: 2,
+                outcome: { kind: 'committed', eventType: 'assistant/message', seq: seqCounter + 1 },
+              },
+            },
+          });
+        }
+        sub.ws.sendJson({
+          type: 'item',
+          streamId: sub.streamId,
+          value: {
+            type: 'event',
+            event: {
+              seq: ++seqCounter,
+              time: Date.now(),
+              type: 'assistant/message',
+              data: {
+                turn: 1,
+                step: 1,
+                message: {
+                  id: 'da_live',
+                  role: 'assistant',
+                  content: [
+                    { type: 'reasoning', text: 'DSH thinking...' },
+                    { type: 'text', text: answer },
+                  ],
+                },
+                usage: { inputTokens: 15, outputTokens: 9, totalTokens: 24 },
+              },
+            },
+          },
+        });
+        sub.ws.sendJson({
+          type: 'item',
+          streamId: sub.streamId,
+          value: {
+            type: 'event',
+            event: {
+              seq: ++seqCounter,
+              time: Date.now(),
+              type: 'todo/write',
+              data: { todos: [{ content: 'Verify wrapped DSH frames', status: 'completed' }] },
+            },
+          },
+        });
+        sub.ws.sendJson({
+          type: 'item',
+          streamId: sub.streamId,
+          value: {
+            type: 'event',
+            event: { seq: ++seqCounter, time: Date.now(), type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+          },
+        });
       }
       return;
     }
-    if (ep === 'session/cancel' || ep === '$events/result') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ result: { ok: true, value: { accepted: true } } }));
+
+    if (ep === '$events/result') {
+      const outcome = args.outcome;
+      const validOutcome =
+        outcome &&
+        ((outcome.kind === 'result' && (outcome.value === 'allowed-once' || outcome.value === 'rejected')) ||
+          outcome.kind === 'next');
+      if (args.clientId !== 'mock_client_1' || !args.eventId || !validOutcome) {
+        return rpcErr(res, 'gateway/arguments-invalid', 'invalid $events/result payload');
+      }
+      rpcOk(res, { accepted: true });
+
+      if (pendingApproval && pendingApproval.eventId === args.eventId) {
+        const p = pendingApproval;
+        pendingApproval = null;
+        const approved = outcome.kind === 'result' && outcome.value === 'allowed-once';
+        const sub = followStreams.get(p.sid);
+        if (sub) {
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'event',
+              event: {
+                seq: ++seqCounter,
+                time: Date.now(),
+                type: 'tool/result',
+                data: {
+                  turn: 1,
+                  step: 1,
+                  message: {
+                    id: 'tm_1',
+                    role: 'tool',
+                    toolCallId: 'dsh_tc_1',
+                    isError: !approved,
+                    content: [{ type: 'text', text: approved ? 'hi\n' : 'rejected by user' }],
+                  },
+                },
+              },
+            },
+          });
+          const finalText = approved ? `DSH approved: ${p.text}` : `DSH rejected: ${p.text}`;
+          if (sub.assistantStream) {
+            sendFragmentedJson(sub.ws, {
+              type: 'item',
+              streamId: sub.streamId,
+              value: {
+                type: 'assistant-stream',
+                frame: {
+                  type: 'chunk',
+                  attemptId: 'att_2',
+                  revision: 5,
+                  index: 0,
+                  time: Date.now(),
+                  chunk: { type: 'text-delta', index: 0, text: finalText },
+                },
+              },
+            });
+          }
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'event',
+              event: {
+                seq: ++seqCounter,
+                time: Date.now(),
+                type: 'assistant/message',
+                data: {
+                  turn: 1,
+                  step: 2,
+                  message: { id: 'da_apr', role: 'assistant', content: [{ type: 'text', text: finalText }] },
+                },
+              },
+            },
+          });
+          sub.ws.sendJson({
+            type: 'item',
+            streamId: sub.streamId,
+            value: {
+              type: 'event',
+              event: { seq: ++seqCounter, time: Date.now(), type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+            },
+          });
+        }
+      }
       return;
+    }
+
+    if (ep === 'session/cancel') {
+      return rpcOk(res, { accepted: true });
     }
   }
 
@@ -112,10 +461,30 @@ server.on('upgrade', (req, socket, head) => {
     const f = JSON.parse(txt);
     if (f.type === 'open' && f.endpoint === '$events') {
       eventsClient = { ws, streamId: f.streamId };
-      ws.sendJson({ type: 'item', streamId: f.streamId, value: { type: 'ready', clientId: 'mock_client_1', host: { home: '/tmp' } } });
+      ws.sendJson({
+        type: 'item',
+        streamId: f.streamId,
+        value: { type: 'ready', clientId: 'mock_client_1', host: { home: '/tmp' } },
+      });
     } else if (f.type === 'open' && f.endpoint === 'session/follow') {
-      const sid = f.payload?.args?.request?.sessionId;
-      if (sid) followStreams.set(sid, { ws, streamId: f.streamId });
+      const reqObj = f.payload?.args?.request || {};
+      const sid = reqObj.address?.sessionId || reqObj.sessionId;
+      if (sid) {
+        followStreams.set(sid, { ws, streamId: f.streamId, assistantStream: reqObj.assistantStream === true });
+        ws.sendJson({
+          type: 'item',
+          streamId: f.streamId,
+          value: {
+            type: 'snapshot',
+            cursor: sid === 'dsh_existing_1' ? 2 : -1,
+            header: { id: sid, version: 4, createdAt: Date.now(), isSeeded: false },
+            records: [],
+            hasMore: false,
+            projections: { asOfSeq: -1, values: { title: sessions.get(sid)?.projections?.values?.title || 'DSH Chat' } },
+            assistantStream: { revision: 0 },
+          },
+        });
+      }
     }
   });
 });

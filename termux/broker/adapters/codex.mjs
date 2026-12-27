@@ -9,9 +9,21 @@ import path from 'node:path';
 import { StdioJsonRpc } from '../jsonrpc.mjs';
 
 const CODEX_MODES = {
-  'read-only': { approvalPolicy: 'on-request', sandbox: 'read-only' },
-  auto: { approvalPolicy: 'on-request', sandbox: 'workspace-write' },
-  'full-access': { approvalPolicy: 'never', sandbox: 'danger-full-access' },
+  'read-only': {
+    approvalPolicy: 'on-request',
+    sandbox: 'read-only',
+    sandboxPolicy: { type: 'readOnly' },
+  },
+  auto: {
+    approvalPolicy: 'on-request',
+    sandbox: 'workspace-write',
+    sandboxPolicy: { type: 'workspaceWrite' },
+  },
+  'full-access': {
+    approvalPolicy: 'never',
+    sandbox: 'danger-full-access',
+    sandboxPolicy: { type: 'dangerFullAccess' },
+  },
 };
 
 function parseTimestamp(v) {
@@ -118,6 +130,9 @@ export class CodexAdapter {
         }
         this._stopping = false;
         this._rejectAllApprovals();
+        this._resumedThreads.clear();
+        this._activeTurns.clear();
+        this._approvals.clear();
         this.store.emit('engine', this.info());
       }
     });
@@ -161,6 +176,9 @@ export class CodexAdapter {
   async stop() {
     this._stopping = true;
     this._rejectAllApprovals();
+    this._resumedThreads.clear();
+    this._activeTurns.clear();
+    this._approvals.clear();
     if (this.child) {
       const c = this.child;
       this.child = null;
@@ -183,6 +201,7 @@ export class CodexAdapter {
         });
       });
     }
+    this._stopping = false;
     this.status = 'stopped';
     this.store.emit('engine', this.info());
     return this.info();
@@ -521,9 +540,20 @@ export class CodexAdapter {
       }
     }
 
+    const rec = this.store.get(this.id, sessionId);
+    const modeKey = rec?.mode && CODEX_MODES[rec.mode] ? rec.mode : this.mode;
+    const modeParams = CODEX_MODES[modeKey] || CODEX_MODES.auto;
+    const turnParams = {
+      threadId: sessionId,
+      input,
+      approvalPolicy: modeParams.approvalPolicy,
+      sandboxPolicy: modeParams.sandboxPolicy,
+      ...(rec?.model ? { model: rec.model } : {}),
+    };
+
     const res = await this.rpc.request(
       'turn/start',
-      { threadId: sessionId, input },
+      turnParams,
       { timeoutMs: 60_000 },
     );
     const turnId = res?.turn?.id || res?.turnId || `cx_turn_${Date.now()}`;

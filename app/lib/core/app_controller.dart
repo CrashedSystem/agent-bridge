@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
@@ -13,8 +14,10 @@ class AppController extends ChangeNotifier {
   AppController({
     PlatformBridge? platform,
     SharedChannel? sharedChannel,
+    BrokerClient? initialClient,
   })  : platform = platform ?? PlatformBridge(),
-        shared = sharedChannel ?? SharedChannel();
+        shared = sharedChannel ?? SharedChannel(),
+        _client = initialClient;
 
   final PlatformBridge platform;
   final SharedChannel shared;
@@ -28,9 +31,12 @@ class AppController extends ChangeNotifier {
   StreamSubscription<Map<String, Object?>>? _streamSub;
   StreamSubscription<bool>? _wsSub;
   bool _booting = false;
+  bool _autoReconnecting = false;
+  DateTime? _lastAutoRepairAt;
   bool _leftApp = false;
   bool _waitingRetry = false;
   bool _keepAliveActive = false;
+  int _openSessionGen = 0;
 
   // Domain state
   List<EngineInfo> engines = const [];
@@ -239,6 +245,7 @@ class AppController extends ChangeNotifier {
         _client!.connectStream();
       }
       await refreshAll();
+      if (bootPhase != BootPhase.ready) return;
       final pendingTap = await platform.consumePendingNotificationTap();
       if (pendingTap != null) {
         await _onNotificationTap(pendingTap);
@@ -384,6 +391,21 @@ class AppController extends ChangeNotifier {
     next.connectStream();
   }
 
+  Future<void> _triggerAutoRepair() async {
+    if (_booting || _autoReconnecting) return;
+    final now = DateTime.now();
+    if (_lastAutoRepairAt != null && now.difference(_lastAutoRepairAt!) < const Duration(seconds: 10)) {
+      return;
+    }
+    _autoReconnecting = true;
+    _lastAutoRepairAt = now;
+    try {
+      await boot();
+    } finally {
+      _autoReconnecting = false;
+    }
+  }
+
   Future<void> refreshAll() async {
     final c = _client;
     if (c == null) return;
@@ -397,12 +419,18 @@ class AppController extends ChangeNotifier {
         await openSession(activeEngineId, activeSessionId!);
       }
       bannerError = null;
+      _lastAutoRepairAt = null;
     } on BrokerHttpException catch (e) {
       if (e.statusCode == 401) {
         await disconnectAndReset();
         return;
       }
       bannerError = e.message;
+    } on SocketException catch (e) {
+      bannerError = '$e';
+      notifyListeners();
+      await _triggerAutoRepair();
+      return;
     } catch (e) {
       bannerError = '$e';
     }
@@ -425,7 +453,9 @@ class AppController extends ChangeNotifier {
     if (matching.isNotEmpty) {
       await openSession(engineId, matching.first.id);
     } else {
+      ++_openSessionGen;
       activeSessionId = null;
+      loadingSession = false;
       messages = [];
       slashCommands = const [];
       planItems = const [];
@@ -597,12 +627,24 @@ class AppController extends ChangeNotifier {
   Future<void> openSession(String engineId, String sessionId) async {
     final c = _client;
     if (c == null) return;
+    final isSameSession = activeEngineId == engineId && activeSessionId == sessionId;
+    final gen = ++_openSessionGen;
     activeEngineId = engineId;
     activeSessionId = sessionId;
+    if (!isSameSession) {
+      messages = [];
+      slashCommands = const [];
+      planItems = const [];
+      pendingApprovals = [];
+      latestDiff = null;
+      sessionUsage = null;
+    }
     loadingSession = true;
+    bannerError = null;
     notifyListeners();
     try {
       final snap = await c.getSessionMessages(engineId, sessionId);
+      if (gen != _openSessionGen) return;
       messages = List<ChatMessage>.from(snap.messages);
       slashCommands = snap.commands;
       planItems = snap.plan;
@@ -612,11 +654,32 @@ class AppController extends ChangeNotifier {
       _upsertSession(snap.session);
       c.trackSubscription(engineId, sessionId, afterSeq: snap.lastSeq);
       _syncKeepAlive();
-    } catch (e) {
-      bannerError = 'Failed to load session: $e';
-    } finally {
       loadingSession = false;
       notifyListeners();
+
+      if (activeEngine?.models.isEmpty ?? true) {
+        try {
+          final refreshed = await c.listEngines();
+          if (gen == _openSessionGen && refreshed.isNotEmpty) {
+            engines = refreshed;
+            notifyListeners();
+          }
+        } catch (_) {}
+      }
+    } on SocketException catch (e) {
+      if (gen != _openSessionGen) return;
+      bannerError = 'Failed to load session: $e';
+      loadingSession = false;
+      notifyListeners();
+      await _triggerAutoRepair();
+    } catch (e) {
+      if (gen != _openSessionGen) return;
+      bannerError = 'Failed to load session: $e';
+    } finally {
+      if (gen == _openSessionGen && loadingSession) {
+        loadingSession = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -634,7 +697,9 @@ class AppController extends ChangeNotifier {
     await c.deleteSession(engineId, sessionId);
     sessions = sessions.where((s) => !(s.engine == engineId && s.id == sessionId)).toList();
     if (activeEngineId == engineId && activeSessionId == sessionId) {
+      ++_openSessionGen;
       activeSessionId = null;
+      loadingSession = false;
       messages = [];
       planItems = const [];
       pendingApprovals = [];
@@ -670,14 +735,64 @@ class AppController extends ChangeNotifier {
 
   Future<void> setActiveModel(String model) async {
     final c = _client;
-    if (c == null) return;
+    final trimmed = model.trim();
+    if (c == null || trimmed.isEmpty) return;
     if (activeSessionId == null) {
       await createNewSession(engineId: activeEngineId);
     }
     if (activeSessionId == null) return;
     try {
-      final updated = await c.setSessionModel(activeEngineId, activeSessionId!, model);
-      _upsertSession(updated);
+      final updated = await c.setSessionModel(activeEngineId, activeSessionId!, trimmed);
+      final effective = (updated.model != null && updated.model!.isNotEmpty)
+          ? updated
+          : SessionSummary(
+              key: updated.key,
+              engine: updated.engine,
+              id: updated.id,
+              title: updated.title,
+              cwd: updated.cwd,
+              model: trimmed,
+              mode: updated.mode,
+              busy: updated.busy,
+              updatedAt: updated.updatedAt,
+              lastSeq: updated.lastSeq,
+              pendingApprovalCount: updated.pendingApprovalCount,
+              usage: updated.usage,
+            );
+      _upsertSession(effective);
+
+      final eng = activeEngine;
+      if (eng != null) {
+        if (eng.models.isEmpty) {
+          try {
+            final refreshed = await c.listEngines();
+            if (refreshed.isNotEmpty) engines = refreshed;
+          } catch (_) {}
+        }
+        final latestEng = activeEngine;
+        if (latestEng != null && !latestEng.models.any((m) => m.id == trimmed)) {
+          _upsertEngine(
+            EngineInfo(
+              id: latestEng.id,
+              name: latestEng.name,
+              priority: latestEng.priority,
+              protocol: latestEng.protocol,
+              status: latestEng.status,
+              installed: latestEng.installed,
+              custom: latestEng.custom,
+              command: latestEng.command,
+              pid: latestEng.pid,
+              startedAt: latestEng.startedAt,
+              error: latestEng.error,
+              cwd: latestEng.cwd,
+              mode: latestEng.mode,
+              binaryPath: latestEng.binaryPath,
+              models: [ModelOption(id: trimmed, name: trimmed), ...latestEng.models],
+            ),
+          );
+        }
+      }
+      bannerError = null;
       notifyListeners();
     } catch (e) {
       bannerError = 'Model switch failed: $e';

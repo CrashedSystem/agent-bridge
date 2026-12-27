@@ -73,10 +73,12 @@ export class DshAdapter {
     this.ws = null;
     this.clientId = null;
     this.models = [];
+    this._defaultModel = null;
     this.defaultCwd = process.env.AGENT_BRIDGE_CWD || process.env.HOME || '/';
     this._followed = new Map();
     this._approvals = new Map();
     this._loadedSessions = new Set();
+    this._sawStreamDelta = new Set();
     this._sessionFiles = new Map(); // sessionId -> file path on disk
     this._lastDiskScanAt = 0;
   }
@@ -119,6 +121,64 @@ export class DshAdapter {
       args: ['web', '--host', '127.0.0.1', '--port', '0', '--no-open'],
       useGrun: false,
     };
+  }
+
+  _parseModelCatalog(catalog) {
+    const out = [];
+    if (Array.isArray(catalog?.groups)) {
+      for (const group of catalog.groups) {
+        const provider = group?.id || group?.provider || '';
+        for (const m of Array.isArray(group?.models) ? group.models : []) {
+          const model = m?.id || m?.model;
+          if (!model) continue;
+          const id = provider ? `${provider}/${model}` : String(model);
+          out.push({
+            id,
+            name: m.name || m.label || id,
+            provider: provider || null,
+            model: String(model),
+          });
+        }
+      }
+    } else {
+      const list = Array.isArray(catalog) ? catalog : catalog?.models || [];
+      for (const m of list) {
+        const provider = m?.provider || null;
+        const rawId = m?.id || m?.model || m?.name || String(m);
+        const model =
+          m?.model ||
+          (provider && rawId.startsWith(`${provider}/`) ? rawId.slice(provider.length + 1) : rawId);
+        const id = provider && !rawId.includes('/') ? `${provider}/${model}` : rawId;
+        out.push({
+          id,
+          name: m?.name || m?.label || id,
+          provider,
+          model,
+        });
+      }
+    }
+    return out;
+  }
+
+  async _discoverModels() {
+    let catalog = null;
+    try {
+      catalog = await this._rpcCall('models/catalog', {});
+    } catch {
+      try {
+        catalog = await this._rpcCall('session/modelCatalog', {});
+      } catch {
+        return;
+      }
+    }
+    const parsed = this._parseModelCatalog(catalog);
+    if (parsed.length > 0) this.models = parsed;
+    const def = catalog?.default;
+    if (def?.provider && def?.model) {
+      this._defaultModel = `${def.provider}/${def.model}`;
+    } else if (this.models.length > 0) {
+      this._defaultModel = this.models[0].id;
+    }
   }
 
   async start({ cwd } = {}) {
@@ -188,6 +248,10 @@ export class DshAdapter {
         this.child = null;
         this.cookieHeader = null;
         this._closeWs();
+        this._loadedSessions.clear();
+        this._approvals.clear();
+        this._followed.clear();
+        this._sawStreamDelta.clear();
         this.store.emit('engine', this.info());
       }
     });
@@ -200,15 +264,8 @@ export class DshAdapter {
       await this._exchangeCookie(token);
       await this._connectMux();
 
-      // Best-effort DSH model discovery
-      try {
-        const mRes = await this._rpcCall('model/list', { _request: {} });
-        const list = Array.isArray(mRes) ? mRes : mRes?.models || [];
-        this.models = list.map((m) => ({
-          id: m.id || m.name || String(m),
-          name: m.label || m.name || m.id || String(m),
-        }));
-      } catch {}
+      // Best-effort DSH model discovery via models/catalog (fallback session/modelCatalog)
+      await this._discoverModels();
 
       this.status = 'running';
       this.startedAt = Date.now();
@@ -226,6 +283,10 @@ export class DshAdapter {
 
   async stop() {
     this._closeWs();
+    this._loadedSessions.clear();
+    this._approvals.clear();
+    this._followed.clear();
+    this._sawStreamDelta.clear();
     if (this.child) {
       const c = this.child;
       this.child = null;
@@ -384,6 +445,16 @@ export class DshAdapter {
               }
             } else if (val.type === 'waterfall') {
               this._onWaterfall(val);
+            } else if (val.type === 'cancel' && val.eventId) {
+              const approvalId = `dsh_apr_${val.eventId}`;
+              const pending = this._approvals.get(approvalId);
+              if (pending) {
+                this._approvals.delete(approvalId);
+                this.store.emitEvent(this.id, pending.sessionId, 'approval.resolved', {
+                  approvalId,
+                  decision: 'cancelled',
+                });
+              }
             }
             return;
           }
@@ -428,11 +499,142 @@ export class DshAdapter {
       type: 'open',
       streamId,
       endpoint: 'session/follow',
-      payload: { args: { request: { sessionId } } },
+      payload: {
+        args: {
+          request: {
+            address: { kind: 'session', sessionId },
+            assistantStream: true,
+            maxMessages: 200,
+            turnWindow: { minMessages: 50, minTurns: 2 },
+          },
+        },
+      },
     });
   }
 
+  _handleFollowEvent(sessionId, ev) {
+    if (!ev || typeof ev !== 'object') return;
+    const kind = ev.type || ev.kind;
+    const d = ev.data && typeof ev.data === 'object' ? ev.data : ev;
+    if (kind === 'turn/start') {
+      this._sawStreamDelta.delete(sessionId);
+      const turnId = ev.turnId || (d.turn != null ? String(d.turn) : String(ev.seq ?? ''));
+      this.store.emitEvent(this.id, sessionId, 'turn.start', { turnId });
+    } else if (kind === 'turn/end') {
+      this._sawStreamDelta.delete(sessionId);
+      const rawReason = d.reason ?? ev.reason;
+      const reasonKind = typeof rawReason === 'string' ? rawReason : rawReason?.kind || 'completed';
+      const status = reasonKind === 'aborted' ? 'cancelled' : reasonKind === 'error' ? 'error' : 'done';
+      const error = rawReason?.error?.message || d.error?.message || ev.error?.message || null;
+      this.store.emitEvent(this.id, sessionId, 'turn.end', {
+        status,
+        error,
+        usage: d.usage || ev.usage || null,
+      });
+    } else if (kind === 'tool-call' || kind === 'tool/call') {
+      const rawInput = d.arguments ?? d.input ?? ev.input;
+      this.store.emitEvent(this.id, sessionId, 'tool.call', {
+        callId: d.callId || d.id || ev.callId || ev.id || `dsh_tc_${Date.now()}`,
+        name: d.name || d.toolName || ev.toolName || ev.name || 'tool',
+        title: d.title || d.name || d.toolName || ev.title || ev.toolName || 'Tool',
+        input:
+          rawInput != null
+            ? typeof rawInput === 'string'
+              ? rawInput
+              : JSON.stringify(rawInput, null, 2)
+            : '',
+        status: 'running',
+      });
+    } else if (kind === 'tool/result') {
+      const msg = d.message;
+      const callId = msg?.toolCallId || d.callId || ev.callId || ev.id;
+      let output = '';
+      if (msg && Array.isArray(msg.content)) {
+        output = msg.content
+          .filter((b) => b && b.type === 'text')
+          .map((b) => b.text || '')
+          .join('');
+      } else if (typeof d.output === 'string') {
+        output = d.output;
+      } else if (d.output !== undefined) {
+        output = JSON.stringify(d.output);
+      } else if (typeof ev.output === 'string') {
+        output = ev.output;
+      } else if (ev.output !== undefined) {
+        output = JSON.stringify(ev.output);
+      }
+      const isError = Boolean(msg?.isError || d.error || d.ok === false || ev.ok === false);
+      this.store.emitEvent(this.id, sessionId, 'tool.update', {
+        callId,
+        output,
+        status: isError ? 'error' : 'completed',
+      });
+    } else if (kind === 'assistant/message') {
+      if (d.usage) {
+        this.store.emitEvent(this.id, sessionId, 'usage.update', {
+          inputTokens: d.usage.inputTokens,
+          outputTokens: d.usage.outputTokens,
+          totalTokens: d.usage.totalTokens,
+        });
+      }
+      if (!this._sawStreamDelta.has(sessionId)) {
+        const blocks = Array.isArray(d.message?.content)
+          ? d.message.content
+          : Array.isArray(d.content)
+            ? d.content
+            : [];
+        for (const b of blocks) {
+          if (b?.type === 'reasoning' && b.text) {
+            this.store.emitEvent(this.id, sessionId, 'thinking.delta', { text: b.text });
+          } else if (b?.type === 'text' && b.text) {
+            this.store.emitEvent(this.id, sessionId, 'text.delta', { text: b.text });
+          }
+        }
+      }
+      this._sawStreamDelta.delete(sessionId);
+    } else if (kind === 'todo/write') {
+      const todos = Array.isArray(d.todos) ? d.todos : [];
+      const items = todos.map((t) => ({
+        content: String(t?.content || ''),
+        status: t?.status === 'completed' || t?.status === 'in_progress' ? t.status : 'pending',
+      }));
+      this.store.emitEvent(this.id, sessionId, 'plan.update', { items });
+    } else if (kind === 'session/title') {
+      if (typeof d.title === 'string' && d.title) {
+        this.store.emitEvent(this.id, sessionId, 'session.title', { title: d.title });
+      }
+    } else if (kind === 'model/selection') {
+      if (d.provider && d.model) {
+        this.store.upsertSession(this.id, sessionId, { model: `${d.provider}/${d.model}` });
+      }
+    } else if (kind === 'chunk' || kind === 'text-chunks' || kind === 'reasoning-chunks') {
+      const part = ev.part || ev;
+      if (part.kind === 'reasoning' || kind === 'reasoning-chunks') {
+        const text = part.delta ?? part.text ?? '';
+        if (text) {
+          this._sawStreamDelta.add(sessionId);
+          this.store.emitEvent(this.id, sessionId, 'thinking.delta', { text });
+        }
+      } else if (part.kind === 'text' || kind === 'text-chunks' || part.delta || part.text) {
+        const text = part.delta ?? part.text ?? '';
+        if (text) {
+          this._sawStreamDelta.add(sessionId);
+          this.store.emitEvent(this.id, sessionId, 'text.delta', { text });
+        }
+      }
+    }
+  }
+
   _onMuxFrame(frame) {
+    if ((frame.type === 'end' || frame.type === 'error') && frame.streamId) {
+      for (const [sid, stid] of this._followed.entries()) {
+        if (stid === frame.streamId) {
+          this._followed.delete(sid);
+          break;
+        }
+      }
+      return;
+    }
     if (frame.type !== 'item' || !frame.value) return;
     let sessionId = null;
     for (const [sid, stid] of this._followed.entries()) {
@@ -443,56 +645,83 @@ export class DshAdapter {
     }
     if (!sessionId) return;
 
-    const ev = frame.value;
-    const kind = ev.type || ev.kind;
-    if (kind === 'turn/start') {
-      this.store.emitEvent(this.id, sessionId, 'turn.start', { turnId: ev.turnId || String(ev.seq || '') });
-    } else if (kind === 'turn/end') {
-      this.store.emitEvent(this.id, sessionId, 'turn.end', {
-        status: ev.reason === 'aborted' ? 'cancelled' : ev.reason === 'error' ? 'error' : 'done',
-        error: ev.error?.message || null,
-        usage: ev.usage || null,
-      });
-    } else if (kind === 'chunk' || kind === 'text-chunks' || kind === 'reasoning-chunks') {
-      const part = ev.part || ev;
-      if (part.kind === 'reasoning' || kind === 'reasoning-chunks') {
-        const text = part.delta || part.text || '';
-        if (text) this.store.emitEvent(this.id, sessionId, 'thinking.delta', { text });
-      } else if (part.kind === 'text' || kind === 'text-chunks' || part.delta || part.text) {
-        const text = part.delta || part.text || '';
-        if (text) this.store.emitEvent(this.id, sessionId, 'text.delta', { text });
+    const val = frame.value;
+    if (val.type === 'snapshot') {
+      const existing = this.store.get(this.id, sessionId);
+      const projTitle = val.projections?.values?.title;
+      if (!existing || existing.messages.length === 0) {
+        const records = Array.isArray(val.records) ? val.records : [];
+        const events = records.map((r) => r?.event || r).filter(Boolean);
+        const msgs = this._parseDshEvents(events);
+        if (msgs.length > 0) {
+          this._loadedSessions.add(sessionId);
+          this.store.hydrateMessages(this.id, sessionId, msgs, {
+            title: projTitle || undefined,
+          });
+        } else if (projTitle) {
+          this.store.upsertSession(this.id, sessionId, { title: projTitle });
+        }
       }
-    } else if (kind === 'tool-call' || kind === 'tool/call') {
-      this.store.emitEvent(this.id, sessionId, 'tool.call', {
-        callId: ev.callId || ev.id || `dsh_tc_${Date.now()}`,
-        name: ev.toolName || ev.name || 'tool',
-        title: ev.title || ev.toolName || 'Tool',
-        input: ev.input ? (typeof ev.input === 'string' ? ev.input : JSON.stringify(ev.input, null, 2)) : '',
-        status: 'running',
-      });
-    } else if (kind === 'tool/result') {
-      this.store.emitEvent(this.id, sessionId, 'tool.update', {
-        callId: ev.callId || ev.id,
-        output: typeof ev.output === 'string' ? ev.output : JSON.stringify(ev.output ?? ''),
-        status: ev.ok === false ? 'error' : 'completed',
-      });
+      return;
     }
+
+    if (val.type === 'event') {
+      this._handleFollowEvent(sessionId, val.event);
+      return;
+    }
+
+    if (val.type === 'assistant-stream') {
+      const sf = val.frame || {};
+      if (sf.type === 'chunk' && sf.chunk) {
+        const chunk = sf.chunk;
+        if (chunk.type === 'text-delta') {
+          const text = chunk.text ?? chunk.delta ?? '';
+          if (text) {
+            this._sawStreamDelta.add(sessionId);
+            this.store.emitEvent(this.id, sessionId, 'text.delta', { text });
+          }
+        } else if (chunk.type === 'reasoning-delta') {
+          const text = chunk.text ?? chunk.delta ?? '';
+          if (text) {
+            this._sawStreamDelta.add(sessionId);
+            this.store.emitEvent(this.id, sessionId, 'thinking.delta', { text });
+          }
+        } else if (chunk.type === 'usage' && chunk.usage) {
+          this.store.emitEvent(this.id, sessionId, 'usage.update', {
+            inputTokens: chunk.usage.inputTokens,
+            outputTokens: chunk.usage.outputTokens,
+            totalTokens: chunk.usage.totalTokens,
+          });
+        }
+      }
+      return;
+    }
+
+    // Graceful fallback for flat event frames
+    this._handleFollowEvent(sessionId, val);
   }
 
   _onWaterfall(val) {
-    const sessionId = val.sessionId || val.payload?.sessionId || 'default';
+    if (val.event && val.event !== 'approval/request') return;
+    const req = val.request || val.payload || {};
+    const sessionId = val.agentId || val.sessionId || req.sessionId || 'default';
     const eventId = val.eventId;
     if (!eventId) return;
     const approvalId = `dsh_apr_${eventId}`;
     this._approvals.set(approvalId, { eventId, sessionId });
+    const toolName = req.toolName || val.name || 'dsh-tool';
+    const displayReason =
+      req.displayReason && typeof req.displayReason === 'object'
+        ? req.displayReason.en || Object.values(req.displayReason).find((v) => typeof v === 'string')
+        : null;
+    const description = displayReason || req.reason || req.command || req.message || JSON.stringify(req, null, 2);
     this.store.emitEvent(this.id, sessionId, 'approval.request', {
       approvalId,
-      toolName: val.payload?.toolName || val.name || 'dsh-tool',
-      title: val.payload?.title || 'DSH Approval Required',
-      command: val.payload?.command || val.payload?.message || JSON.stringify(val.payload || {}, null, 2),
+      toolName,
+      title: req.title || `Allow ${toolName}?`,
+      command: description,
       options: [
         { id: 'allow_once', label: 'Approve' },
-        { id: 'allow_session', label: 'Approve Always' },
         { id: 'deny', label: 'Deny' },
       ],
     });
@@ -505,7 +734,7 @@ export class DshAdapter {
     this._loadedSessions.add(sessionId);
     const rec = this.store.upsertSession(this.id, sessionId, {
       cwd: cwd || this.defaultCwd,
-      model: model || this.models[0]?.id || null,
+      model: model || this._defaultModel || this.models[0]?.id || null,
       commands: [{ name: 'compact', description: 'Compact DSH conversation' }],
     });
     this._ensureFollow(sessionId);
@@ -519,7 +748,7 @@ export class DshAdapter {
         const rows = Array.isArray(res) ? res : res?.items || res?.sessions || [];
         for (const row of rows) {
           const id = row?.sessionId || row?.id;
-          if (!id || row.archived) continue;
+          if (!id || row.archived || row.origin === 'subagent') continue;
           const projTitle = row.projections?.values?.title || row.projections?.title;
           this.store.upsertSession(this.id, id, {
             title: row.title || projTitle || 'DSH Session',
@@ -746,10 +975,34 @@ export class DshAdapter {
 
   async setModel(sessionId, model) {
     await this.ensureRunning();
-    try {
-      await this._rpcCall('session/setModel', { request: { sessionId, model } });
-    } catch {}
-    const rec = this.store.upsertSession(this.id, sessionId, { model });
+    const raw = String(model || '').trim();
+    const match = this.models.find((m) => m.id === raw || m.model === raw);
+    let provider = match?.provider || '';
+    let modelName = match?.model || raw;
+    if (!provider && raw.includes('/')) {
+      const idx = raw.indexOf('/');
+      provider = raw.slice(0, idx);
+      modelName = raw.slice(idx + 1);
+    } else if (!provider && this.models[0]?.provider) {
+      provider = this.models[0].provider;
+    }
+    const canonicalId = match?.id || (provider && !raw.includes('/') ? `${provider}/${modelName}` : raw);
+
+    let selected = false;
+    if (provider && modelName) {
+      try {
+        await this._rpcCall('session/selectModel', {
+          request: { sessionId, provider, model: modelName },
+        });
+        selected = true;
+      } catch {}
+    }
+    if (!selected) {
+      try {
+        await this._rpcCall('session/setModel', { request: { sessionId, model: raw } });
+      } catch {}
+    }
+    const rec = this.store.upsertSession(this.id, sessionId, { model: canonicalId });
     return this.store.summaryOf(rec);
   }
 
@@ -764,17 +1017,42 @@ export class DshAdapter {
   }
 
   async deleteSession(sessionId) {
+    this._loadedSessions.delete(sessionId);
+    this._followed.delete(sessionId);
+    this._sawStreamDelta.delete(sessionId);
     if (this.status === 'running' && this.cookieHeader) {
       try {
-        await this._rpcCall('session/archive', { request: { sessionId } });
-      } catch {}
+        await this._rpcCall('workspace/archiveSession', {
+          request: { sessionId, stopActivity: true },
+        });
+      } catch {
+        try {
+          await this._rpcCall('session/archive', { request: { sessionId } });
+        } catch {}
+      }
     }
     this.store.delete(this.id, sessionId);
     return { deleted: true };
   }
 
   async forkSession(sessionId) {
+    await this.ensureRunning();
     const orig = this.store.get(this.id, sessionId);
+    try {
+      const res = await this._rpcCall('session/fork', { request: { sessionId } });
+      const newId = res?.sessionId || res?.id;
+      if (newId) {
+        this._loadedSessions.add(newId);
+        const rec = this.store.upsertSession(this.id, newId, {
+          title: `${orig?.title || 'DSH Session'} (fork)`,
+          cwd: orig?.cwd || this.defaultCwd,
+          model: orig?.model || this._defaultModel || this.models[0]?.id || null,
+          commands: [{ name: 'compact', description: 'Compact DSH conversation' }],
+        });
+        this._ensureFollow(newId);
+        return this.store.summaryOf(rec);
+      }
+    } catch {}
     return this.createSession({ cwd: orig?.cwd || this.defaultCwd, model: orig?.model });
   }
 
@@ -812,24 +1090,36 @@ export class DshAdapter {
     const entry = this._approvals.get(approvalId);
     if (!entry) throw Object.assign(new Error('approval not found'), { status: 404 });
     this._approvals.delete(approvalId);
+    const outcome =
+      decision === 'pass'
+        ? { kind: 'next' }
+        : {
+            kind: 'result',
+            value:
+              decision === 'deny' || decision === 'reject' || decision === 'cancelled'
+                ? 'rejected'
+                : 'allowed-once',
+          };
     await this._rpcCall('$events/result', {
       clientId: this.clientId,
       eventId: entry.eventId,
-      value: {
-        approved: decision !== 'deny' && decision !== 'reject',
-        remember: decision === 'allow_session',
-      },
+      outcome,
     });
     this.store.emitEvent(this.id, sessionId, 'approval.resolved', { approvalId, decision });
     return { ok: true };
   }
 }
 
+const MAX_WS_FRAME = 8 * 1024 * 1024; // 8 MiB inbound frame/message cap
+
 class RawWsClient extends EventEmitter {
   constructor(socket, head) {
     super();
     this.socket = socket;
     this._buf = Buffer.alloc(0);
+    this._fragOpcode = 0;
+    this._fragParts = [];
+    this._fragLen = 0;
     this.closed = false;
     socket.on('data', (c) => this._onData(c));
     socket.on('close', () => this._markClosed());
@@ -851,7 +1141,7 @@ class RawWsClient extends EventEmitter {
   }
 
   _send(opcode, payload) {
-    if (this.closed) return;
+    if (this.closed || this.socket.destroyed) return;
     const mask = crypto.randomBytes(4);
     const len = payload.length;
     let header;
@@ -872,15 +1162,22 @@ class RawWsClient extends EventEmitter {
     }
     const masked = Buffer.alloc(len);
     for (let i = 0; i < len; i++) masked[i] = payload[i] ^ mask[i & 3];
-    this.socket.write(Buffer.concat([header, mask, masked]));
+    try {
+      this.socket.write(Buffer.concat([header, mask, masked]));
+    } catch {
+      this._markClosed();
+    }
   }
 
   _onData(chunk) {
+    if (this.closed) return;
     this._buf = this._buf.length ? Buffer.concat([this._buf, chunk]) : chunk;
     while (this._buf.length >= 2) {
       const b0 = this._buf[0];
       const b1 = this._buf[1];
+      const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
       let len = b1 & 0x7f;
       let off = 2;
       if (len === 126) {
@@ -889,21 +1186,81 @@ class RawWsClient extends EventEmitter {
         off = 4;
       } else if (len === 127) {
         if (this._buf.length < 10) return;
-        len = Number(this._buf.readBigUInt64BE(2));
+        const big = this._buf.readBigUInt64BE(2);
+        if (big > BigInt(MAX_WS_FRAME)) {
+          this.close();
+          return;
+        }
+        len = Number(big);
         off = 10;
       }
-      if (this._buf.length < off + len) return;
-      const payload = this._buf.subarray(off, off + len);
-      this._buf = this._buf.subarray(off + len);
-      if (opcode === 0x1) this.emit('message', payload.toString('utf8'));
-      else if (opcode === 0x9) this._send(0xa, payload);
-      else if (opcode === 0x8) this.close();
+      if (len > MAX_WS_FRAME) {
+        this.close();
+        return;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (this._buf.length < off + maskLen + len) return;
+      const payload = Buffer.from(this._buf.subarray(off + maskLen, off + maskLen + len));
+      if (masked) {
+        const maskKey = this._buf.subarray(off, off + 4);
+        for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
+      }
+      this._buf = this._buf.subarray(off + maskLen + len);
+
+      if (opcode === 0x8) {
+        this.close();
+        return;
+      }
+      if (opcode === 0x9) {
+        this._send(0xa, payload);
+        continue;
+      }
+      if (opcode === 0xa) {
+        this.emit('pong', payload);
+        continue;
+      }
+
+      if (opcode === 0x0) {
+        if (!this._fragOpcode) {
+          this.close();
+          return;
+        }
+        this._fragLen += payload.length;
+        if (this._fragLen > MAX_WS_FRAME) {
+          this.close();
+          return;
+        }
+        this._fragParts.push(payload);
+        if (fin) {
+          const full = Buffer.concat(this._fragParts);
+          const op = this._fragOpcode;
+          this._fragOpcode = 0;
+          this._fragParts = [];
+          this._fragLen = 0;
+          if (op === 0x1) this.emit('message', full.toString('utf8'));
+        }
+      } else if (opcode === 0x1 || opcode === 0x2) {
+        if (this._fragOpcode) {
+          this.close();
+          return;
+        }
+        if (fin) {
+          if (opcode === 0x1) this.emit('message', payload.toString('utf8'));
+        } else {
+          this._fragOpcode = opcode;
+          this._fragParts = [payload];
+          this._fragLen = payload.length;
+        }
+      }
     }
   }
 
   _markClosed() {
     if (this.closed) return;
     this.closed = true;
+    this._fragOpcode = 0;
+    this._fragParts = [];
+    this._fragLen = 0;
     this.emit('close');
   }
 }

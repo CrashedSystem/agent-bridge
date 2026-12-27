@@ -17,6 +17,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBroker } from '../broker/server.mjs';
 import { DshAdapter } from '../broker/adapters/dsh.mjs';
+import { OpenCodeAdapter } from '../broker/adapters/opencode.mjs';
+import { GenericAcpAdapter } from '../broker/custom-acp.mjs';
+import { SessionStore } from '../broker/store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOCK_OPENCODE = path.join(__dirname, 'mock-opencode.mjs');
@@ -257,12 +260,21 @@ async function run() {
     assert.equal(ocModelRes.json.session.model, 'anthropic/claude-haiku-4');
     console.log('PASS 4. OpenCode ACP E2E (attachment + approval + streaming + rename + configOptions models)');
 
-    // 5. Codex app-server E2E (approval + mode/model + rename + delete)
+    // 5. Codex app-server E2E (approval + mode/model + turn/start params + rename + delete)
     await reqJson(port, 'POST', '/v1/engines/codex/start', { token, body: { cwd: workDir, mode: 'auto' } });
     const cxSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'codex', cwd: workDir } });
     const cxSid = cxSess.json.session.id;
     await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/mode`, { token, body: { mode: 'full-access' } });
     await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/model`, { token, body: { model: 'gpt-5.3-codex' } });
+
+    await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/prompt`, { token, body: { text: 'CHECK_TURN_PARAMS' } });
+    const cxTurn1 = await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'turn.end');
+    const cxSnap1 = await reqJson(port, 'GET', `/v1/sessions/codex/${cxSid}/messages`, { token });
+    assert.match(
+      cxSnap1.json.messages.at(-1).text,
+      /TurnParams: model=gpt-5\.3-codex approval=never sandbox=dangerFullAccess/,
+      'Codex turn/start must pass model, approvalPolicy, and sandboxPolicy',
+    );
 
     await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid}/prompt`, { token, body: { text: 'RUN_CMD ls' } });
     const cxApr = await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'approval.request');
@@ -270,20 +282,74 @@ async function run() {
       token,
       body: { approvalId: cxApr.event.data.approvalId, decision: 'allow_session' },
     });
-    await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'turn.end');
+    await ws.waitFor(
+      (m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'turn.end' && m.event.seq > cxTurn1.event.seq,
+    );
     await reqJson(port, 'DELETE', `/v1/sessions/codex/${cxSid}`, { token });
-    console.log('PASS 5. Codex app-server E2E (mode/model + approval + streaming + delete)');
+    console.log('PASS 5. Codex app-server E2E (mode/model + turn/start policies + approval + streaming + delete)');
 
-    // 6. DSH web E2E
+    // 6. DSH web E2E (models/catalog + session/selectModel + wrapped streaming + fragmented WS + approval/request + fork + archive)
     await reqJson(port, 'POST', '/v1/engines/dsh/start', { token, body: { cwd: workDir } });
+    const dshEngRes = await reqJson(port, 'GET', '/v1/engines', { token });
+    const dshInfo = dshEngRes.json.engines.find((e) => e.id === 'dsh');
+    assert.deepEqual(
+      dshInfo.models.map((m) => m.id),
+      ['deepseek-official/deepseek-chat', 'deepseek-official/deepseek-reasoner'],
+      'DSH models/catalog must parse provider/model pairs',
+    );
+    assert.equal(dshInfo.models[0].provider, 'deepseek-official');
+    assert.equal(dshInfo.models[0].model, 'deepseek-chat');
+
     const dshSess = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'dsh', cwd: workDir } });
     const dshSid = dshSess.json.session.id;
+    assert.equal(dshSess.json.session.model, 'deepseek-official/deepseek-chat');
+
+    const dshModelRes = await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/model`, {
+      token,
+      body: { model: 'deepseek-official/deepseek-reasoner' },
+    });
+    assert.equal(dshModelRes.status, 200);
+    assert.equal(dshModelRes.json.session.model, 'deepseek-official/deepseek-reasoner');
+
     await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/prompt`, { token, body: { text: 'hello dsh' } });
-    await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'turn.end');
+    const dshTurn1 = await ws.waitFor((m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'turn.end');
     const dshSnap = await reqJson(port, 'GET', `/v1/sessions/dsh/${dshSid}/messages`, { token });
-    assert.match(dshSnap.json.messages.at(-1).text, /DSH answer: hello dsh/);
-    ws.close();
-    console.log('PASS 6. DSH web E2E (cookie exchange + RPC + /api/remote.mux)');
+    assert.equal(dshSnap.json.messages.at(-1).thinking, 'DSH thinking...');
+    assert.equal(
+      dshSnap.json.messages.at(-1).text,
+      'DSH answer: hello dsh',
+      'DSH fragmented WS assistant-stream text-delta must reassemble cleanly without duplication',
+    );
+    assert.equal(dshSnap.json.plan.length, 1);
+    assert.equal(dshSnap.json.plan[0].content, 'Verify wrapped DSH frames');
+    assert.equal(dshSnap.json.usage?.inputTokens, 15);
+
+    // DSH waterfall approval/request + $events/result
+    await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/prompt`, { token, body: { text: 'NEED_APPROVAL run echo' } });
+    const dshApr = await ws.waitFor(
+      (m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'approval.request',
+    );
+    assert.equal(dshApr.event.data.toolName, 'bash');
+    assert.match(dshApr.event.data.command, /Allow bash to run echo hi\?/);
+    const dshAprRes = await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/approve`, {
+      token,
+      body: { approvalId: dshApr.event.data.approvalId, decision: 'allow_once' },
+    });
+    assert.equal(dshAprRes.status, 200);
+    const dshTurn2 = await ws.waitFor(
+      (m) => m.type === 'event' && m.event.engine === 'dsh' && m.event.type === 'turn.end' && m.event.seq > dshTurn1.event.seq,
+    );
+    const dshSnap2 = await reqJson(port, 'GET', `/v1/sessions/dsh/${dshSid}/messages`, { token });
+    assert.equal(dshSnap2.json.messages.at(-1).text, 'DSH approved: NEED_APPROVAL run echo');
+    assert.equal(dshSnap2.json.messages.at(-1).tools[0].output, 'hi\n');
+
+    // DSH session/fork + workspace/archiveSession
+    const dshForkRes = await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/fork`, { token });
+    assert.equal(dshForkRes.status, 201);
+    assert.match(dshForkRes.json.session.id, /^dsh_fork_/);
+    const dshDelRes = await reqJson(port, 'DELETE', `/v1/sessions/dsh/${dshForkRes.json.session.id}`, { token });
+    assert.equal(dshDelRes.status, 200);
+    console.log('PASS 6. DSH web E2E (models/catalog + selectModel + wrapped/fragmented WS + approval + fork + archive)');
 
     // 6b. Existing session discovery + message history hydration across OpenCode, Codex, and DSH
     const allSessRes = await reqJson(port, 'GET', '/v1/sessions', { token });
@@ -307,6 +373,72 @@ async function run() {
     assert.match(dshHist.json.messages[0].text, /Previous DSH question/);
     assert.match(dshHist.json.messages[1].text, /Previous DSH answer/);
     console.log('PASS 6b. Existing session discovery & history hydration (OpenCode + Codex + DSH)');
+
+    // 6c. Engine stop/restart clears loaded/resumed caches and re-loads cleanly
+    {
+      const ocAdapter = broker.engines.get('opencode');
+      const cxAdapter = broker.engines.get('codex');
+      const dshAdapter = broker.engines.get('dsh');
+
+      // OpenCode stop -> caches cleared -> restart -> prompts reload cleanly
+      assert.ok(ocAdapter._loadedSessions.size > 0);
+      await reqJson(port, 'POST', '/v1/engines/opencode/stop', { token });
+      assert.equal(ocAdapter._loadedSessions.size, 0, 'OpenCode _loadedSessions must clear on stop');
+      assert.equal(ocAdapter._replayBuffers.size, 0, 'OpenCode _replayBuffers must clear on stop');
+      assert.equal(ocAdapter._approvals.size, 0, 'OpenCode _approvals must clear on stop');
+      await reqJson(port, 'POST', '/v1/engines/opencode/start', { token, body: { cwd: workDir } });
+      const seqBeforeOc = broker.store._globalSeq;
+      await reqJson(port, 'POST', `/v1/sessions/opencode/${ocSid}/prompt`, { token, body: { text: 'after restart' } });
+      await ws.waitFor(
+        (m) => m.type === 'event' && m.event.engine === 'opencode' && m.event.type === 'turn.end' && m.event.seq > seqBeforeOc,
+      );
+      assert.ok(ocAdapter._loadedSessions.has(ocSid), 'OpenCode must re-load session after restart');
+      const ocAfter = await reqJson(port, 'GET', `/v1/sessions/opencode/${ocSid}/messages`, { token });
+      assert.match(ocAfter.json.messages.at(-1).text, /OpenCode echo: after restart/);
+
+      // Codex stop -> caches cleared -> restart -> prompts re-resume cleanly
+      const cxSess2 = await reqJson(port, 'POST', '/v1/sessions', { token, body: { engine: 'codex', cwd: workDir } });
+      const cxSid2 = cxSess2.json.session.id;
+      assert.ok(cxAdapter._resumedThreads.size > 0);
+      await reqJson(port, 'POST', '/v1/engines/codex/stop', { token });
+      assert.equal(cxAdapter._resumedThreads.size, 0, 'Codex _resumedThreads must clear on stop');
+      assert.equal(cxAdapter._activeTurns.size, 0, 'Codex _activeTurns must clear on stop');
+      assert.equal(cxAdapter._approvals.size, 0, 'Codex _approvals must clear on stop');
+      await reqJson(port, 'POST', '/v1/engines/codex/start', { token, body: { cwd: workDir } });
+      const seqBeforeCx = broker.store._globalSeq;
+      await reqJson(port, 'POST', `/v1/sessions/codex/${cxSid2}/prompt`, { token, body: { text: 'after restart' } });
+      await ws.waitFor(
+        (m) => m.type === 'event' && m.event.engine === 'codex' && m.event.type === 'turn.end' && m.event.seq > seqBeforeCx,
+      );
+      assert.ok(cxAdapter._resumedThreads.has(cxSid2), 'Codex must re-resume thread after restart');
+      const cxAfter = await reqJson(port, 'GET', `/v1/sessions/codex/${cxSid2}/messages`, { token });
+      assert.match(cxAfter.json.messages.at(-1).text, /Codex reply: after restart/);
+
+      // DSH stop -> caches cleared -> restart -> prompts re-follow cleanly
+      assert.ok(dshAdapter._loadedSessions.size > 0);
+      assert.ok(dshAdapter._followed.size > 0);
+      await reqJson(port, 'POST', '/v1/engines/dsh/stop', { token });
+      assert.equal(dshAdapter._loadedSessions.size, 0, 'DSH _loadedSessions must clear on stop');
+      assert.equal(dshAdapter._followed.size, 0, 'DSH _followed must clear on stop');
+      assert.equal(dshAdapter._approvals.size, 0, 'DSH _approvals must clear on stop');
+      await reqJson(port, 'POST', '/v1/engines/dsh/start', { token, body: { cwd: workDir } });
+      const seqBeforeDsh = broker.store._globalSeq;
+      await reqJson(port, 'POST', `/v1/sessions/dsh/${dshSid}/prompt`, { token, body: { text: 'after restart' } });
+      await ws.waitFor(
+        (m) =>
+          m.type === 'event' &&
+          m.event.engine === 'dsh' &&
+          m.event.type === 'turn.end' &&
+          m.event.seq > Math.max(dshTurn2.event.seq, seqBeforeDsh),
+      );
+      assert.ok(dshAdapter._followed.has(dshSid), 'DSH must re-follow session after restart');
+      const dshAfter = await reqJson(port, 'GET', `/v1/sessions/dsh/${dshSid}/messages`, { token });
+      assert.equal(dshAfter.json.messages.at(-1).text, 'DSH answer: after restart');
+
+      console.log('PASS 6c. Engine stop/restart clears loaded/resumed/followed caches and re-loads cleanly');
+    }
+
+    ws.close();
 
     // 7. agent-keeper E2E
     const sharedDir = path.join(tmpDir, 'shared');
@@ -373,7 +505,58 @@ async function run() {
       console.log('PASS 8. DSH _commandSpec (grun only for ELF dsh, direct exec fallback)');
     }
 
-    console.log('\nALL 8 EXPANDED TERMUX TESTS PASSED!');
+    // 9. Custom ACP agent must NOT pick up OpenCode local disk/CLI sessions
+    {
+      const savedHome = process.env.HOME;
+      const savedOcCmd = process.env.AGENT_BRIDGE_OPENCODE_CMD;
+      const fakeHome = path.join(tmpDir, 'fake-home');
+      const ocSessDir = path.join(fakeHome, '.local', 'share', 'opencode', 'storage', 'session', 'proj1');
+      fs.mkdirSync(ocSessDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ocSessDir, 'oc_disk_leak.json'),
+        JSON.stringify({
+          id: 'oc_disk_leak',
+          title: 'OpenCode Local Disk Session',
+          directory: workDir,
+          time: { updated: Date.now() },
+        }),
+      );
+      process.env.HOME = fakeHome;
+      delete process.env.AGENT_BRIDGE_OPENCODE_CMD;
+      try {
+        const isoStore = new SessionStore();
+        const customAcp = new GenericAcpAdapter({
+          id: 'acp_isolated',
+          name: 'Isolated ACP',
+          command: 'node',
+          args: [MOCK_OPENCODE],
+          store: isoStore,
+          log: () => {},
+        });
+        const customSessions = await customAcp.listSessions();
+        assert.equal(customSessions.length, 0, 'Custom ACP adapter must NOT steal OpenCode disk sessions');
+        assert.equal(
+          await customAcp._loadViaCliExport('oc_disk_leak'),
+          false,
+          'Custom ACP adapter must NOT run OpenCode CLI export',
+        );
+
+        // Sanity check: OpenCode itself DOES pick up the fixture session when unmocked
+        const realOc = new OpenCodeAdapter({ store: isoStore, log: () => {} });
+        const ocSessions = await realOc.listSessions();
+        assert.ok(
+          ocSessions.some((s) => s.id === 'oc_disk_leak'),
+          'OpenCodeAdapter should discover local OpenCode disk sessions when unmocked',
+        );
+      } finally {
+        process.env.HOME = savedHome;
+        if (savedOcCmd === undefined) delete process.env.AGENT_BRIDGE_OPENCODE_CMD;
+        else process.env.AGENT_BRIDGE_OPENCODE_CMD = savedOcCmd;
+      }
+      console.log('PASS 9. Custom ACP agent isolation (does NOT pick up OpenCode local sessions)');
+    }
+
+    console.log('\nALL 9 EXPANDED TERMUX TESTS PASSED!');
   } finally {
     await broker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

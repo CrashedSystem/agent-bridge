@@ -37,7 +37,15 @@ class BrokerClient {
 
   String? _subEngine;
   String? _subSessionId;
-  int _lastSeenSeq = 0;
+  final Map<String, int> _lastSeqBySession = {};
+  String? _brokerInstanceId;
+
+  String _sessionKey(String engine, String sessionId) => '$engine:$sessionId';
+
+  int lastSeqFor(String engine, String sessionId) =>
+      _lastSeqBySession[_sessionKey(engine, sessionId)] ?? 0;
+
+  String? get brokerInstanceId => _brokerInstanceId;
 
   Uri _uri(String path, [Map<String, String>? query]) => Uri(
         scheme: 'http',
@@ -253,9 +261,15 @@ class BrokerClient {
   }
 
   Future<SessionSnapshot> getSessionMessages(String engine, String sessionId) async {
-    final res = await _request('GET', '/v1/sessions/$engine/${Uri.encodeComponent(sessionId)}/messages');
+    final res = await _request(
+      'GET',
+      '/v1/sessions/$engine/${Uri.encodeComponent(sessionId)}/messages',
+      timeout: const Duration(seconds: 45),
+    );
     final snap = SessionSnapshot.fromJson(res);
-    if (snap.lastSeq > _lastSeenSeq) _lastSeenSeq = snap.lastSeq;
+    final key = _sessionKey(engine, sessionId);
+    final prev = _lastSeqBySession[key] ?? 0;
+    if (snap.lastSeq > prev) _lastSeqBySession[key] = snap.lastSeq;
     return snap;
   }
 
@@ -341,8 +355,40 @@ class BrokerClient {
   void trackSubscription(String engine, String sessionId, {int afterSeq = 0}) {
     _subEngine = engine;
     _subSessionId = sessionId;
-    if (afterSeq > _lastSeenSeq) _lastSeenSeq = afterSeq;
+    final key = _sessionKey(engine, sessionId);
+    final prev = _lastSeqBySession[key] ?? 0;
+    if (afterSeq > prev) _lastSeqBySession[key] = afterSeq;
     _sendSubscribe();
+  }
+
+  /// Processes a decoded WebSocket message from the broker, updating
+  /// per-session sequence cursors and resetting them if `instanceId` changes.
+  void processIncomingMessage(Map<String, Object?> map) {
+    if (map['type'] == 'ready') {
+      final nextInstanceId = map['instanceId'] as String?;
+      if (nextInstanceId != null && nextInstanceId.isNotEmpty) {
+        final instanceChanged = _brokerInstanceId != null && _brokerInstanceId != nextInstanceId;
+        _brokerInstanceId = nextInstanceId;
+        if (instanceChanged) {
+          _lastSeqBySession.clear();
+          _sendSubscribe();
+        }
+      }
+    }
+    final ev = map['event'];
+    if (ev is Map) {
+      final eng = ev['engine'] as String?;
+      final sid = ev['sessionId'] as String?;
+      final seq = (ev['seq'] as num?)?.toInt();
+      if (eng != null && sid != null && seq != null) {
+        final key = _sessionKey(eng, sid);
+        final prev = _lastSeqBySession[key] ?? 0;
+        if (seq > prev) _lastSeqBySession[key] = seq;
+      }
+    }
+    if (!_streamController.isClosed) {
+      _streamController.add(map);
+    }
   }
 
   void connectStream() {
@@ -385,13 +431,7 @@ class BrokerClient {
           try {
             final parsed = jsonDecode(raw);
             if (parsed is Map) {
-              final map = parsed.cast<String, Object?>();
-              final ev = map['event'];
-              if (ev is Map) {
-                final seq = (ev['seq'] as num?)?.toInt();
-                if (seq != null && seq > _lastSeenSeq) _lastSeenSeq = seq;
-              }
-              _streamController.add(map);
+              processIncomingMessage(parsed.cast<String, Object?>());
             }
           } catch (_) {}
         },
@@ -407,12 +447,14 @@ class BrokerClient {
   void _sendSubscribe() {
     final ws = _ws;
     if (ws == null || ws.readyState != WebSocket.open) return;
-    if (_subEngine != null && _subSessionId != null) {
+    final eng = _subEngine;
+    final sid = _subSessionId;
+    if (eng != null && sid != null) {
       ws.add(jsonEncode({
         'type': 'subscribe',
-        'engine': _subEngine,
-        'sessionId': _subSessionId,
-        'afterSeq': _lastSeenSeq,
+        'engine': eng,
+        'sessionId': sid,
+        'afterSeq': lastSeqFor(eng, sid),
       }));
     }
   }

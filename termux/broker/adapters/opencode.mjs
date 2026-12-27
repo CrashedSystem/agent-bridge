@@ -169,6 +169,9 @@ export class OpenCodeAdapter {
         }
         this._stopping = false;
         this._rejectAllApprovals();
+        this._loadedSessions.clear();
+        this._replayBuffers.clear();
+        this._approvals.clear();
         this.store.emit('engine', this.info());
       }
     });
@@ -189,6 +192,7 @@ export class OpenCodeAdapter {
       this.capabilities = init?.agentCapabilities || {};
       this.status = 'running';
       this.startedAt = Date.now();
+      await this._probeCliModels();
       this.log(`initialized ACP (protocol=${init?.protocolVersion ?? 1})`);
       this.store.emit('engine', this.info());
       return this.info();
@@ -201,9 +205,36 @@ export class OpenCodeAdapter {
     }
   }
 
+  async _probeCliModels() {
+    if (this.id !== 'opencode' || process.env.AGENT_BRIDGE_OPENCODE_CMD || this.models.length > 0) return;
+    try {
+      const { stdout } = await execFileAsync('opencode', ['models'], {
+        cwd: this.defaultCwd,
+        timeout: 2500,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      const clean = stdout.replace(/\x1b\[[0-9;]*m/g, '');
+      const seen = new Set();
+      const models = [];
+      for (const rawLine of clean.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || /\s/.test(line) || !line.includes('/')) continue;
+        if (seen.has(line)) continue;
+        seen.add(line);
+        models.push({ id: line, name: line });
+      }
+      if (models.length > 0 && this.models.length === 0) {
+        this.models = models;
+      }
+    } catch {}
+  }
+
   async stop() {
     this._stopping = true;
     this._rejectAllApprovals();
+    this._loadedSessions.clear();
+    this._replayBuffers.clear();
+    this._approvals.clear();
     if (this.child) {
       const c = this.child;
       this.child = null;
@@ -226,6 +257,7 @@ export class OpenCodeAdapter {
         });
       });
     }
+    this._stopping = false;
     this.status = 'stopped';
     this.store.emit('engine', this.info());
     return this.info();
@@ -285,8 +317,8 @@ export class OpenCodeAdapter {
       } catch {}
     }
 
-    // 2) CLI / local disk discovery when not using a mock override (works even before Start!)
-    if (!process.env.AGENT_BRIDGE_OPENCODE_CMD && Date.now() - this._lastCliScanAt > 4000) {
+    // 2) CLI / local disk discovery for OpenCode only (never GenericAcpAdapter subclasses)
+    if (this.id === 'opencode' && !process.env.AGENT_BRIDGE_OPENCODE_CMD && Date.now() - this._lastCliScanAt > 4000) {
       this._lastCliScanAt = Date.now();
       await this._scanLocalSessions().catch(() => {});
     }
@@ -295,6 +327,7 @@ export class OpenCodeAdapter {
   }
 
   async _scanLocalSessions() {
+    if (this.id !== 'opencode' || process.env.AGENT_BRIDGE_OPENCODE_CMD) return;
     // Try `opencode session list --format json` first (supports both SQLite & JSON storage)
     try {
       const { stdout } = await execFileAsync('opencode', ['session', 'list', '--format', 'json'], {
@@ -349,7 +382,7 @@ export class OpenCodeAdapter {
     // Attempt ACP session/load (replays conversation as session/update notifications)
     if (this.status === 'running' && this.rpc) {
       await this._loadViaAcp(sessionId, existing?.cwd || this.defaultCwd);
-    } else if (!process.env.AGENT_BRIDGE_OPENCODE_CMD) {
+    } else if (this.id === 'opencode' && !process.env.AGENT_BRIDGE_OPENCODE_CMD) {
       // If stopped, try CLI export first so opening history is instant without waiting for boot
       const hydrated = await this._loadViaCliExport(sessionId);
       if (!hydrated) {
@@ -384,7 +417,7 @@ export class OpenCodeAdapter {
       }
     } catch (err) {
       this.log(`session/load ${sessionId} skipped: ${err.message}`);
-      if (!process.env.AGENT_BRIDGE_OPENCODE_CMD) {
+      if (this.id === 'opencode' && !process.env.AGENT_BRIDGE_OPENCODE_CMD) {
         await this._loadViaCliExport(sessionId).catch(() => {});
       }
     } finally {
@@ -393,6 +426,7 @@ export class OpenCodeAdapter {
   }
 
   async _loadViaCliExport(sessionId) {
+    if (this.id !== 'opencode' || process.env.AGENT_BRIDGE_OPENCODE_CMD) return false;
     try {
       const { stdout } = await execFileAsync('opencode', ['export', sessionId], {
         cwd: this.defaultCwd,

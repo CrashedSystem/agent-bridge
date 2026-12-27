@@ -577,7 +577,13 @@ class _ChatScreenState extends State<ChatScreen> {
                 : (eng?.isStarting ?? false)
                     ? '시작 중'
                     : '대기';
-    final modelLabel = _shortModel(sess?.model ?? eng?.models.firstOrNull?.name);
+    final rawModel = sess?.model;
+    final matchedModelName = (rawModel != null && rawModel.isNotEmpty && eng != null)
+        ? eng.models.where((m) => m.id == rawModel).firstOrNull?.name
+        : null;
+    final modelLabel = _shortModel(
+      matchedModelName ?? (rawModel != null && rawModel.isNotEmpty ? rawModel : null) ?? eng?.models.firstOrNull?.name,
+    );
 
     return BackdropGroup(
       child: SizedBox(

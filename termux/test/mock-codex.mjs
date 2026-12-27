@@ -96,6 +96,10 @@ rl.on('line', (line) => {
         method: 'item/commandExecution/requestApproval',
         params: { threadId, turnId, itemId: 'cmd_1', command: 'ls -la' },
       });
+    } else if (text.includes('CHECK_TURN_PARAMS')) {
+      const summary = `model=${msg.params.model || ''} approval=${msg.params.approvalPolicy || ''} sandbox=${msg.params.sandboxPolicy?.type || ''}`;
+      send({ method: 'item/agentMessage/delta', params: { threadId, turnId, delta: `TurnParams: ${summary}` } });
+      send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
     } else {
       send({ method: 'item/agentMessage/delta', params: { threadId, turnId, delta: `Codex reply: ${text}` } });
       send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });

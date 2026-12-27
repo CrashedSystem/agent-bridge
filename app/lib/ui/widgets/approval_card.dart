@@ -19,20 +19,30 @@ class ApprovalCard extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+      margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
+      decoration: ShapeDecoration(
         color: ext.cardFill,
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: ext.warn.withValues(alpha: 0.7), width: 1.1),
+        shape: RoundedSuperellipseBorder(
+          borderRadius: BorderRadius.circular(20),
+          side: BorderSide(color: ext.warn.withValues(alpha: 0.48), width: 0.9),
+        ),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(Icons.shield_outlined, size: 18, color: ext.warn),
-              const SizedBox(width: 8),
+              Container(
+                width: 28,
+                height: 28,
+                decoration: ShapeDecoration(
+                  color: ext.warn.withValues(alpha: 0.14),
+                  shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9)),
+                ),
+                child: Icon(Icons.shield_outlined, size: 16, color: ext.warn),
+              ),
+              const SizedBox(width: 9),
               Expanded(
                 child: Text(
                   request.title,
@@ -41,9 +51,9 @@ class ApprovalCard extends StatelessWidget {
               ),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                decoration: BoxDecoration(
-                  color: ext.warn.withValues(alpha: 0.16),
-                  borderRadius: BorderRadius.circular(999),
+                decoration: ShapeDecoration(
+                  color: ext.warn.withValues(alpha: 0.15),
+                  shape: const StadiumBorder(),
                 ),
                 child: Text(
                   request.toolName,
@@ -58,10 +68,12 @@ class ApprovalCard extends StatelessWidget {
               width: double.infinity,
               constraints: const BoxConstraints(maxHeight: 150),
               padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
+              decoration: ShapeDecoration(
                 color: ext.codeFill,
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: ext.hairline, width: 0.7),
+                shape: RoundedSuperellipseBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  side: BorderSide(color: ext.hairline, width: 0.65),
+                ),
               ),
               child: SingleChildScrollView(
                 child: SelectableText(
@@ -81,7 +93,7 @@ class ApprovalCard extends StatelessWidget {
                   OutlinedButton(
                     style: OutlinedButton.styleFrom(
                       foregroundColor: ext.err,
-                      side: BorderSide(color: ext.err.withValues(alpha: 0.5)),
+                      side: BorderSide(color: ext.err.withValues(alpha: 0.45)),
                     ),
                     onPressed: () => onDecision(opt.id),
                     child: Text(opt.label),
@@ -95,7 +107,7 @@ class ApprovalCard extends StatelessWidget {
                   OutlinedButton(
                     style: OutlinedButton.styleFrom(
                       foregroundColor: scheme.primary,
-                      side: BorderSide(color: scheme.primary.withValues(alpha: 0.45)),
+                      side: BorderSide(color: scheme.primary.withValues(alpha: 0.4)),
                     ),
                     onPressed: () => onDecision(opt.id),
                     child: Text(opt.label),
