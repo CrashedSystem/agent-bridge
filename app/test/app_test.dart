@@ -418,4 +418,35 @@ void main() {
     expect(find.text('-oldLine'), findsOneWidget);
     expect(find.text('+newLine'), findsOneWidget);
   });
+
+  testWidgets('ChatScreen opens existing long session anchored at the latest (bottom) message', (tester) async {
+    final ctrl = AppController();
+    ctrl.bootPhase = BootPhase.ready;
+    ctrl.engines = const [
+      EngineInfo(id: 'opencode', name: 'OpenCode', priority: 1, protocol: 'acp-stdio', status: 'running', installed: true),
+    ];
+    ctrl.activeEngineId = 'opencode';
+    ctrl.activeSessionId = 'long_sess';
+    ctrl.messages = [
+      for (int i = 0; i < 40; i++)
+        ChatMessage(
+          id: 'm_$i',
+          role: i.isEven ? 'user' : 'assistant',
+          text: 'Historical message #$i',
+          status: 'done',
+          createdAt: i + 1,
+        ),
+    ];
+
+    await tester.pumpWidget(AgentBridgeApp(controller: ctrl));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Latest message (#39) must be immediately visible at the bottom; oldest (#0) is scrolled above viewport.
+    expect(find.text('Historical message #39'), findsOneWidget);
+    expect(find.text('Historical message #0'), findsNothing);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    ctrl.dispose();
+  });
 }

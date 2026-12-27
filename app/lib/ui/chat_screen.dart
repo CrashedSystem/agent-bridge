@@ -93,6 +93,8 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _showSlash = false;
   bool _hasDraft = false;
   bool _scrolledTop = false;
+  bool _showScrollToBottom = false;
+  String? _lastSessionKey;
   int _tipIndex = 0;
   List<FsEntry> _mentionResults = const [];
   String? _activeMentionToken;
@@ -101,6 +103,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    _lastSessionKey = _sessionKeyOf(widget.controller);
     _inputCtrl.addListener(_onInputChanged);
     _scrollCtrl.addListener(_onScroll);
     widget.controller.addListener(_onControllerUpdate);
@@ -117,11 +120,34 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  String? _sessionKeyOf(AppController ctrl) =>
+      ctrl.activeSessionId == null ? null : '${ctrl.activeEngineId}:${ctrl.activeSessionId}';
+
+  void _scrollToBottom({bool animate = false}) {
+    if (!_scrollCtrl.hasClients) return;
+    if (animate) {
+      _scrollCtrl.animateTo(
+        0.0,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+      );
+    } else {
+      _scrollCtrl.jumpTo(0.0);
+    }
+  }
+
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
-    final next = _scrollCtrl.offset > 8;
-    if (next != _scrolledTop) {
-      setState(() => _scrolledTop = next);
+    final pos = _scrollCtrl.position;
+    // In a `reverse: true` list, offset 0 is the bottom (latest message) and
+    // maxScrollExtent is the top (oldest message).
+    final nextTopVeil = pos.maxScrollExtent > 8 && (pos.maxScrollExtent - pos.pixels) > 8;
+    final nextJump = pos.pixels > 180;
+    if (nextTopVeil != _scrolledTop || nextJump != _showScrollToBottom) {
+      setState(() {
+        _scrolledTop = nextTopVeil;
+        _showScrollToBottom = nextJump;
+      });
     }
   }
 
@@ -168,16 +194,26 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _onControllerUpdate() {
     if (!mounted) return;
-    if (_scrollCtrl.hasClients && widget.controller.isStreaming) {
-      final pos = _scrollCtrl.position;
-      if (pos.maxScrollExtent - pos.pixels < 150) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_scrollCtrl.hasClients) {
-            _scrollCtrl.jumpTo(_scrollCtrl.position.maxScrollExtent);
-          }
-        });
+    final nextKey = _sessionKeyOf(widget.controller);
+    final sessionChanged = nextKey != _lastSessionKey;
+    if (sessionChanged) {
+      _lastSessionKey = nextKey;
+      if (_showScrollToBottom) {
+        setState(() => _showScrollToBottom = false);
       }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _scrollToBottom(animate: false);
+        _onScroll();
+      });
+      return;
     }
+
+    // Recompute top veil after history finishes hydrating into the list.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _onScroll();
+    });
   }
 
   Future<void> _submit() async {
@@ -192,13 +228,7 @@ class _ChatScreenState extends State<ChatScreen> {
     });
     await widget.controller.sendPrompt(text);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollCtrl.hasClients) {
-        _scrollCtrl.animateTo(
-          _scrollCtrl.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 240),
-          curve: Curves.easeOutCubic,
-        );
-      }
+      if (mounted) _scrollToBottom(animate: true);
     });
   }
 
@@ -436,17 +466,21 @@ class _ChatScreenState extends State<ChatScreen> {
                               child: _emptyState(context, ctrl, activeEng),
                             )
                           : ListView.builder(
+                              key: ValueKey('chat_list_${ctrl.activeEngineId}_${ctrl.activeSessionId}'),
                               controller: _scrollCtrl,
+                              reverse: true,
                               padding: EdgeInsets.fromLTRB(16, headerHeight + 10, 16, 156),
                               itemCount: msgs.length + (ctrl.planItems.isNotEmpty ? 1 : 0),
                               itemBuilder: (context, idx) {
-                                if (ctrl.planItems.isNotEmpty && idx == 0) {
+                                final hasPlan = ctrl.planItems.isNotEmpty;
+                                if (hasPlan && idx == 0) {
                                   return Padding(
                                     padding: const EdgeInsets.only(bottom: 10),
                                     child: PlanCard(items: ctrl.planItems),
                                   );
                                 }
-                                final msgIdx = ctrl.planItems.isNotEmpty ? idx - 1 : idx;
+                                final reversedIdx = hasPlan ? idx - 1 : idx;
+                                final msgIdx = msgs.length - 1 - reversedIdx;
                                 return _messageRow(context, msgs[msgIdx], ctrl);
                               },
                             ),
@@ -513,7 +547,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
 
-                // 6) Bottom dock: approvals, @mention / slash palettes, draft attachments, floating 28dp glass composer
+                // 6) Bottom dock: jump-to-bottom key, approvals, @mention / slash palettes, draft attachments, floating 28dp glass composer
                 Positioned(
                   left: 0,
                   right: 0,
@@ -527,6 +561,30 @@ class _ChatScreenState extends State<ChatScreen> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          if (hasConversation && _showScrollToBottom)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: Center(
+                                child: SizedBox.square(
+                                  dimension: 40,
+                                  child: GlassSurface(
+                                    tier: GlassTier.chrome,
+                                    circle: true,
+                                    onTap: () => _scrollToBottom(animate: true),
+                                    child: Tooltip(
+                                      message: '맨 아래로',
+                                      child: Center(
+                                        child: Icon(
+                                          Icons.keyboard_arrow_down_rounded,
+                                          size: 22,
+                                          color: scheme.onSurface,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                           for (final apr in ctrl.pendingApprovals)
                             ApprovalCard(
                               request: apr,
