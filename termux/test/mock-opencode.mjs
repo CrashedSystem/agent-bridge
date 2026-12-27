@@ -7,6 +7,23 @@ const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...o
 
 let pendingPerm = null;
 
+const MODEL_OPTIONS = [
+  { value: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' },
+  { value: 'anthropic/claude-haiku-4', name: 'Claude Haiku 4' },
+];
+let currentModel = 'anthropic/claude-sonnet-4';
+
+function modelConfigOption(current) {
+  return {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: current,
+    options: MODEL_OPTIONS,
+  };
+}
+
 rl.on('line', (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -50,10 +67,7 @@ rl.on('line', (line) => {
       id: msg.id,
       result: {
         sessionId,
-        models: {
-          currentModelId: 'anthropic/claude-sonnet-4',
-          availableModels: [{ modelId: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' }],
-        },
+        configOptions: [modelConfigOption('anthropic/claude-sonnet-4')],
       },
     });
     send({
@@ -65,6 +79,14 @@ rl.on('line', (line) => {
           availableCommands: [{ name: 'compact', description: 'Compact session context' }],
         },
       },
+    });
+  } else if (msg.method === 'session/set_config_option') {
+    const { sessionId, configId, value } = msg.params || {};
+    if (configId === 'model' && MODEL_OPTIONS.some((o) => o.value === value)) currentModel = value;
+    send({ id: msg.id, result: { configOptions: [modelConfigOption(currentModel)] } });
+    send({
+      method: 'session/update',
+      params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: [modelConfigOption(currentModel)] } },
     });
   } else if (msg.method === 'session/list') {
     send({
@@ -90,10 +112,7 @@ rl.on('line', (line) => {
     send({
       id: msg.id,
       result: {
-        models: {
-          currentModelId: 'anthropic/claude-sonnet-4',
-          availableModels: [{ modelId: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4' }],
-        },
+        configOptions: [modelConfigOption('anthropic/claude-sonnet-4')],
       },
     });
   } else if (msg.method === 'session/prompt') {

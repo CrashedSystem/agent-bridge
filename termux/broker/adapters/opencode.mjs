@@ -49,6 +49,36 @@ function parseTimestamp(v) {
   return Date.now();
 }
 
+// OpenCode ACP 2.6+ (and ACP session config options generally) reports the model picker
+// as configOptions[] entries rather than the legacy models.availableModels/currentModelId
+// pair. Read the `model` option and fall back to the legacy shape for older builds.
+function parseConfigOptions(configOptions) {
+  if (!Array.isArray(configOptions)) return null;
+  const modelOpt = configOptions.find((c) => c && c.id === 'model');
+  if (!modelOpt) return { models: [], currentModelId: null };
+  const models = Array.isArray(modelOpt.options)
+    ? modelOpt.options
+        .filter((o) => o && o.value != null)
+        .map((o) => ({ id: String(o.value), name: String(o.name || o.value) }))
+    : [];
+  const currentModelId = modelOpt.currentValue != null ? String(modelOpt.currentValue) : null;
+  return { models, currentModelId };
+}
+
+function sessionModelsFromResult(res) {
+  if (Array.isArray(res?.configOptions)) return parseConfigOptions(res.configOptions);
+  if (Array.isArray(res?.models?.availableModels)) {
+    return {
+      models: res.models.availableModels.map((m) => ({
+        id: m.modelId || m.id || String(m),
+        name: m.name || m.modelId || String(m),
+      })),
+      currentModelId: res.models.currentModelId != null ? String(res.models.currentModelId) : null,
+    };
+  }
+  return null;
+}
+
 export class OpenCodeAdapter {
   constructor({ store, log }) {
     this.id = 'opencode';
@@ -216,15 +246,13 @@ export class OpenCodeAdapter {
     });
     const sessionId = res?.sessionId || `oc_${crypto.randomUUID()}`;
     this._loadedSessions.add(sessionId);
-    if (Array.isArray(res?.models?.availableModels)) {
-      this.models = res.models.availableModels.map((m) => ({
-        id: m.modelId || m.id || String(m),
-        name: m.name || m.modelId || String(m),
-      }));
+    const sessionModels = sessionModelsFromResult(res);
+    if (sessionModels && sessionModels.models.length > 0) {
+      this.models = sessionModels.models;
       this.store.emit('engine', this.info());
     }
-    const activeModel = model || res?.models?.currentModelId || null;
-    if (model && model !== res?.models?.currentModelId) {
+    const activeModel = model || sessionModels?.currentModelId || null;
+    if (model && model !== sessionModels?.currentModelId) {
       await this.setModel(sessionId, model).catch(() => {});
     }
     const rec = this.store.upsertSession(this.id, sessionId, {
@@ -344,16 +372,14 @@ export class OpenCodeAdapter {
         { timeoutMs: 15_000 },
       );
       this._loadedSessions.add(sessionId);
-      if (Array.isArray(res?.models?.availableModels)) {
-        this.models = res.models.availableModels.map((m) => ({
-          id: m.modelId || m.id || String(m),
-          name: m.name || m.modelId || String(m),
-        }));
+      const sessionModels = sessionModelsFromResult(res);
+      if (sessionModels && sessionModels.models.length > 0) {
+        this.models = sessionModels.models;
         this.store.emit('engine', this.info());
       }
       if (buf.length > 0) {
         this.store.hydrateMessages(this.id, sessionId, buf, {
-          model: res?.models?.currentModelId || undefined,
+          model: sessionModels?.currentModelId || undefined,
         });
       }
     } catch (err) {
@@ -424,14 +450,21 @@ export class OpenCodeAdapter {
 
   async setModel(sessionId, model) {
     await this.ensureRunning();
+    let activeModel = model;
     try {
-      await this.rpc.request('session/set_model', { sessionId, modelId: model });
+      const res = await this.rpc.request('session/set_config_option', { sessionId, configId: 'model', value: model });
+      const sessionModels = parseConfigOptions(res?.configOptions);
+      if (sessionModels && sessionModels.models.length > 0) {
+        this.models = sessionModels.models;
+        this.store.emit('engine', this.info());
+      }
+      if (sessionModels?.currentModelId) activeModel = sessionModels.currentModelId;
     } catch {
       try {
-        await this.rpc.request('session/set_config_option', { sessionId, configId: 'model', value: model });
+        await this.rpc.request('session/set_model', { sessionId, modelId: model });
       } catch {}
     }
-    const rec = this.store.upsertSession(this.id, sessionId, { model });
+    const rec = this.store.upsertSession(this.id, sessionId, { model: activeModel });
     return this.store.summaryOf(rec);
   }
 
@@ -691,6 +724,18 @@ export class OpenCodeAdapter {
       case 'session_info_update': {
         if (typeof update.title === 'string') {
           this.store.emitEvent(this.id, sessionId, 'session.title', { title: update.title });
+        }
+        break;
+      }
+      case 'config_option_update': {
+        const sessionModels = parseConfigOptions(update.configOptions);
+        if (!sessionModels) break;
+        if (sessionModels.models.length > 0) {
+          this.models = sessionModels.models;
+          this.store.emit('engine', this.info());
+        }
+        if (sessionModels.currentModelId) {
+          this.store.upsertSession(this.id, sessionId, { model: sessionModels.currentModelId });
         }
         break;
       }
