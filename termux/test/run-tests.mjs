@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startBroker } from '../broker/server.mjs';
+import { DshAdapter } from '../broker/adapters/dsh.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MOCK_OPENCODE = path.join(__dirname, 'mock-opencode.mjs');
@@ -338,7 +339,41 @@ async function run() {
       keeperProc.kill('SIGTERM');
     }
 
-    console.log('\nALL 7 EXPANDED TERMUX TESTS PASSED!');
+    // 8. DSH _commandSpec: grun only for a real ELF dsh, direct exec for wrapper scripts
+    {
+      const savedCmd = process.env.AGENT_BRIDGE_DSH_CMD;
+      const savedPath = process.env.PATH;
+      delete process.env.AGENT_BRIDGE_DSH_CMD;
+      const binDir = path.join(tmpDir, 'dsh-bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const grunPath = path.join(binDir, 'grun');
+      const dshPath = path.join(binDir, 'dsh');
+      const writeExec = (file, content) => { fs.writeFileSync(file, content); fs.chmodSync(file, 0o755); };
+      writeExec(grunPath, '#!/bin/sh\nexit 0\n');
+      writeExec(dshPath, '#!/bin/sh\nexit 0\n');
+      process.env.PATH = `${binDir}:${savedPath}`;
+      const adapter = new DshAdapter({ store: broker.store, log: () => {} });
+      try {
+        const spec = adapter._commandSpec();
+        assert.equal(spec.useGrun, false, 'wrapper-script dsh must not be launched through grun');
+        assert.equal(spec.cmd, dshPath);
+        assert.deepEqual(spec.args.slice(0, 2), ['web', '--host']);
+
+        // A real ELF binary (magic only — never executed) may go through grun by absolute path.
+        writeExec(dshPath, Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.from('fake-elf')]));
+        const elfSpec = adapter._commandSpec();
+        assert.equal(elfSpec.useGrun, true);
+        assert.equal(elfSpec.cmd, 'grun');
+        assert.equal(elfSpec.args[0], dshPath);
+      } finally {
+        if (savedCmd === undefined) delete process.env.AGENT_BRIDGE_DSH_CMD;
+        else process.env.AGENT_BRIDGE_DSH_CMD = savedCmd;
+        process.env.PATH = savedPath;
+      }
+      console.log('PASS 8. DSH _commandSpec (grun only for ELF dsh, direct exec fallback)');
+    }
+
+    console.log('\nALL 8 EXPANDED TERMUX TESTS PASSED!');
   } finally {
     await broker.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
