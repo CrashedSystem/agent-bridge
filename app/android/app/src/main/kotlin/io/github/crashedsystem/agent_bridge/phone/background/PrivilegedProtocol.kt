@@ -6,8 +6,8 @@ import android.os.Bundle
  * Shared IPC contract between the app process ([ShizukuStarter] / [BackgroundControl])
  * and the privileged Shizuku process ([PrivilegedDisplayService] / [PrivilegedDisplayHost]).
  *
- * Uses flat [Bundle] payloads so the same schema can later be reused over a framed
- * Self-ADB (`app_process`) socket transport without changing the host or core logic.
+ * Modelled directly on `dsh-Go`'s `PrivilegedProtocol`: flat [Bundle] payloads supporting
+ * single-round-trip target-verified actions, post-action screen return, and release receipts.
  */
 object Proto {
     const val VERSION: Int = 1
@@ -27,6 +27,7 @@ object Proto {
         const val SCROLL = "scroll"
         const val TEXT = "text"
         const val KEY = "key"
+        const val COORDINATE = "coordinate"
         const val HANDOFF_TO_MAIN = "handoff_to_main"
         const val RELEASE = "release"
         const val DESTROY = "destroy"
@@ -37,6 +38,11 @@ object Proto {
         const val DEVICE_LOCKED = "deviceLocked"
         const val SECURE_WINDOW = "secureWindow"
         const val NOT_LAUNCHABLE = "notLaunchable"
+        const val LAUNCH_UNCONFIRMED = "launchUnconfirmed"
+        const val TARGET_MATCH_REFUSED = "targetMatchRefused"
+        const val TEXT_READBACK_MISMATCH = "textReadbackMismatch"
+        const val TEXT_UNSUPPORTED = "textUnsupported"
+        const val FRAME_NOT_READY = "frameNotReady"
         const val INPUT_REJECTED = "inputRejected"
         const val INPUT_API_UNAVAILABLE = "inputApiUnavailable"
         const val TREE_CLEANUP_PENDING = "treeCleanupPending"
@@ -76,8 +82,23 @@ object Proto {
         const val ELEMENTS = "elements"
         const val SECURE = "secure"
         const val JPEG = "jpeg"
+        const val IMAGE_WIDTH = "imageWidth"
+        const val IMAGE_HEIGHT = "imageHeight"
         const val KEYBOARD_VISIBLE = "keyboardVisible"
         const val PORTRAIT = "portrait"
+        const val SETTLE_MS = "settleMs"
+        const val SKIP_READ = "skipRead"
+
+        // Pre-action target verification (single-RPC, zero extra OP_READ round-trip)
+        const val VERIFY_TARGET = "verifyTarget"
+        const val EXPECT_WINDOW_ID = "expectWindowId"
+        const val EXPECT_LEFT = "expectLeft"
+        const val EXPECT_TOP = "expectTop"
+        const val EXPECT_RIGHT = "expectRight"
+        const val EXPECT_BOTTOM = "expectBottom"
+        const val EXPECT_VIEW_ID = "expectViewId"
+        const val EXPECT_LABEL = "expectLabel"
+        const val ACTION_ATTEMPTED = "actionAttempted"
 
         // Input
         const val X = "x"
@@ -87,10 +108,12 @@ object Proto {
         const val X2 = "x2"
         const val Y2 = "y2"
         const val LONG = "long"
+        const val GESTURE = "gesture"
         const val DEADLINE_MS = "deadlineMs"
         const val DURATION_MS = "durationMs"
         const val TEXT = "text"
         const val SUBMIT = "submit"
+        const val READBACK_TEXT = "readbackText"
         const val KEY_CODE = "keyCode"
     }
 

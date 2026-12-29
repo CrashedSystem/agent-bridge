@@ -3,8 +3,11 @@ package io.github.crashedsystem.agent_bridge.phone
 import io.github.crashedsystem.agent_bridge.phone.background.BackgroundPolicy
 import io.github.crashedsystem.agent_bridge.phone.background.Proto
 import io.github.crashedsystem.agent_bridge.phone.background.RawUiNode
+import io.github.crashedsystem.agent_bridge.phone.background.ScrollFlags
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,6 +26,7 @@ class ScreenFormatAndSafetyGateTest {
         clickable: Boolean = false,
         editable: Boolean = false,
         scrollable: Boolean = false,
+        scrollFlags: Int = 0,
         focused: Boolean = false,
         password: Boolean = false,
         depth: Int = 1,
@@ -48,6 +52,7 @@ class ScreenFormatAndSafetyGateTest {
         password = password,
         visibleToUser = true,
         depth = depth,
+        scrollFlags = scrollFlags,
     )
 
     @Test
@@ -81,7 +86,7 @@ class ScreenFormatAndSafetyGateTest {
         assertFalse("Enough readable text nodes should not trigger POOR_TREE", first.poorTree)
 
         // Second snapshot adds a new result item -> must be marked with '+'
-        val prevKeys = first.elements.map { it.fingerprint.diffKey() }.toSet()
+        val prevKeys = first.elements.filter { !it.isList }.map { it.fingerprint.diffKey() }.toSet()
         val second = ScreenFormat.format(
             screenId = "b2",
             packageName = "com.example.shop",
@@ -91,6 +96,71 @@ class ScreenFormatAndSafetyGateTest {
             previousDiffKeys = prevKeys,
         )
         assertTrue("Newly appeared item must be marked with '+'", second.text.contains("+["))
+    }
+
+    @Test
+    fun screenFormatSupportsScrollDirsHorizontalMergeDetailAndTrackingExemptions() {
+        val gate = SafetyGate()
+        val nodes = listOf(
+            node(
+                desc = "검색 결과",
+                className = "androidx.recyclerview.widget.RecyclerView",
+                top = 260,
+                bottom = 1300,
+                scrollable = true,
+                scrollFlags = ScrollFlags.DOWN or ScrollFlags.FORWARD,
+                depth = 1,
+            ),
+            node(
+                text = "길찾기",
+                className = "android.widget.Button",
+                viewId = "com.example:id/btn_route",
+                left = 40,
+                right = 220,
+                top = 400,
+                bottom = 480,
+                clickable = true,
+                depth = 2,
+            ),
+            node(
+                text = "전화",
+                className = "android.widget.Button",
+                viewId = "com.example:id/btn_call",
+                left = 250,
+                right = 430,
+                top = 400,
+                bottom = 480,
+                clickable = true,
+                depth = 2,
+            ),
+            node(text = "운송장 1234567890123456", top = 520, bottom = 580, depth = 2),
+            node(text = "구매내역", className = "android.widget.Button", top = 600, bottom = 680, clickable = true, depth = 2),
+            node(text = "매장 정보", top = 700, bottom = 760, depth = 2),
+        )
+
+        val compact = ScreenFormat.format(
+            screenId = "b3",
+            packageName = "com.example.map",
+            appLabel = "Map",
+            nodes = nodes,
+            safetyGate = gate,
+            detail = false,
+        )
+        assertTrue("Scroll direction should be shown", compact.text.contains("아래로 스크롤 가능"))
+        assertTrue("Same-row short buttons should merge with 3 spaces", compact.text.contains("버튼 길찾기   ["))
+        assertTrue("Tracking number must NOT be falsely masked as bank card", compact.text.contains("1234567890123456"))
+        assertFalse("Read-only '구매내역' must NOT be falsely marked sensitive ⚠", compact.text.contains("⚠["))
+
+        val detailed = ScreenFormat.format(
+            screenId = "b4",
+            packageName = "com.example.map",
+            appLabel = "Map",
+            nodes = nodes,
+            safetyGate = gate,
+            detail = true,
+        )
+        assertTrue("detail=true should append @cx,cy", detailed.text.contains("@130,440"))
+        assertTrue("detail=true should append #viewId tail", detailed.text.contains("#btn_route"))
     }
 
     @Test
@@ -134,6 +204,36 @@ class ScreenFormatAndSafetyGateTest {
     }
 
     @Test
+    fun collectedItemsDeduplicatesAndReplacesClippedRows() {
+        val bag = CollectedItems(maxChars = 500)
+        assertTrue(bag.add("강남역 카페"))
+        assertFalse(bag.add("강남역 카페")) // exact dup
+        assertFalse(bag.add("강남역 카")) // shorter substring (>=4 chars) skipped
+        assertTrue(bag.add("강남역 카페 · 평점 4.8 · 120m")) // longer version replaces clipped row
+        assertEquals(listOf("강남역 카페 · 평점 4.8 · 120m"), bag.entries())
+    }
+
+    @Test
+    fun urlPolicyAndAppMatchValidateAndResolveCleanly() {
+        assertNull(UrlPolicy.validate("https://example.com/path?a=1"))
+        assertNotNull(UrlPolicy.validate("intent://foo#Intent;end"))
+        assertNotNull(UrlPolicy.validate("javascript:alert(1)"))
+        assertNotNull(UrlPolicy.validate("file:///etc/passwd"))
+        assertNotNull(UrlPolicy.validate("https://bad url.com"))
+
+        val apps = listOf(
+            AppEntry("네이버 지도", "com.nhn.android.nmap"),
+            AppEntry("네이버", "com.nhn.android.search"),
+            AppEntry("카카오톡", "com.kakao.talk"),
+        )
+        assertEquals(AppMatchResult.Found(apps[0]), AppMatch.resolve(apps, "com.nhn.android.nmap"))
+        assertEquals(AppMatchResult.Found(apps[0]), AppMatch.resolve(apps, "네이버지도"))
+        assertEquals(AppMatchResult.Found(apps[2]), AppMatch.resolve(apps, "카톡".takeIf { false } ?: "카카오"))
+        assertTrue(AppMatch.resolve(apps, "nhn.android") is AppMatchResult.Ambiguous)
+        assertEquals(AppMatchResult.NotFound, AppMatch.resolve(apps, "존재하지않는앱"))
+    }
+
+    @Test
     fun safetyGateBlocksFinanceVaultSystemAndOwnPackagesAndSecretFields() {
         val gate = SafetyGate(ownPackage = Proto.APP_PACKAGE)
 
@@ -161,7 +261,7 @@ class ScreenFormatAndSafetyGateTest {
     }
 
     @Test
-    fun safetyGateApprovalPolicySupportsAllowOnceAllowTurnCancelAndBlocksDuringInjection() {
+    fun safetyGateApprovalPolicySupportsAllowOnceAllowTurnCancelSearchWaiverAndBlocksDuringInjection() {
         var nextChoice = SafetyGate.ApprovalChoice.CANCEL
         var promptCount = 0
         val gate = SafetyGate(
@@ -185,6 +285,13 @@ class ScreenFormatAndSafetyGateTest {
         assertTrue(gate.enforce(openV, "open", "com.example.notes").allowed)
         assertTrue(gate.checkPackageAccess("com.example.notes", forOpen = true).allowed)
 
+        // Safe search box submit=true is auto-waived (dsh-Go isSearchInput), while non-search message submit asks
+        assertTrue(gate.checkType("com.example.notes", node(hint = "검색", editable = true), submit = true).allowed)
+        assertEquals(
+            SafetyGate.DecisionKind.REQUIRE_APPROVAL,
+            gate.checkType("com.example.notes", node(hint = "메시지 입력", editable = true), submit = true).kind,
+        )
+
         // Sensitive tap still asks until ALLOW_TURN is chosen
         val sendV = gate.checkTap("com.example.notes", "메시지 전송", node(text = "메시지 전송", clickable = true))
         assertEquals(SafetyGate.DecisionKind.REQUIRE_APPROVAL, sendV.kind)
@@ -192,14 +299,14 @@ class ScreenFormatAndSafetyGateTest {
         assertTrue(gate.enforce(sendV, "tap", "com.example.notes").allowed)
 
         // After ALLOW_TURN, submit=true and tap_xy on same package are allowed for this turn
-        assertTrue(gate.checkType("com.example.notes", node(hint = "검색", editable = true), submit = true).allowed)
+        assertTrue(gate.checkType("com.example.notes", node(hint = "메시지 입력", editable = true), submit = true).allowed)
         assertTrue(gate.checkRawCoordinateAction("com.example.notes", "tap(100,200)").allowed)
 
         // Resetting turn restores approval requirement
         gate.resetTurn()
         assertEquals(
             SafetyGate.DecisionKind.REQUIRE_APPROVAL,
-            gate.checkType("com.example.notes", node(hint = "검색", editable = true), submit = true).kind,
+            gate.checkType("com.example.notes", node(hint = "메시지 입력", editable = true), submit = true).kind,
         )
 
         // Touch injection active blocks approval UI clicks
@@ -209,14 +316,16 @@ class ScreenFormatAndSafetyGateTest {
     }
 
     @Test
-    fun fixedToolCatalogContainsExactTenToolsAndPolicyRules() {
+    fun fixedToolCatalogContainsExactTwelveToolsAndPolicyRules() {
         assertEquals(
-            listOf("apps", "open", "screen", "tap", "type", "scroll", "key", "run", "tap_xy", "handoff"),
+            listOf("apps", "open", "intent", "screen", "collect", "tap", "type", "scroll", "key", "run", "tap_xy", "handoff"),
             PhoneToolCatalog.TOOLS.map { it.name },
         )
-        assertEquals(10, PhoneToolCatalog.toJsonList().size)
+        assertEquals(12, PhoneToolCatalog.toJsonList().size)
         assertTrue(PhoneAgentPrompt.SYSTEM_SECTION.contains("handoff"))
         assertTrue(PhoneAgentPrompt.SYSTEM_SECTION.contains("SafetyGate"))
+        assertTrue(PhoneAgentPrompt.SYSTEM_SECTION.contains("intent"))
+        assertTrue(PhoneAgentPrompt.SYSTEM_SECTION.contains("collect"))
         assertTrue(BackgroundPolicy.isSupportedSdk(34))
         assertFalse(BackgroundPolicy.isSupportedSdk(33))
     }

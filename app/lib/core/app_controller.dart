@@ -1326,6 +1326,7 @@ class AppController extends ChangeNotifier {
         if (data['usage'] is Map) {
           sessionUsage = UsageStats.fromJson((data['usage'] as Map).cast<String, Object?>());
         }
+        unawaited(platform.endPhoneTurn());
         break;
     }
     _syncKeepAlive();

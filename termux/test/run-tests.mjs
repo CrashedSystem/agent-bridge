@@ -598,13 +598,13 @@ async function run() {
       console.log('PASS 10. OpenCode replay titles, paragraph breaks, force refresh, and turn.end tool settling');
     }
 
-    // 11. Phone-control MCP server (10 fixed tools) + broker WS phone.invoke / phone.result bridge
+    // 11. Phone-control MCP server (12 fixed tools) + broker WS phone.invoke / phone.result bridge
     {
       const phoneToolsRes = await reqJson(port, 'GET', '/v1/phone/tools', { token });
       assert.equal(phoneToolsRes.status, 200);
       assert.deepEqual(
         phoneToolsRes.json.tools.map((t) => t.name),
-        ['apps', 'open', 'screen', 'tap', 'type', 'scroll', 'key', 'run', 'tap_xy', 'handoff'],
+        ['apps', 'open', 'intent', 'screen', 'collect', 'tap', 'type', 'scroll', 'key', 'run', 'tap_xy', 'handoff'],
       );
       assert.match(phoneToolsRes.json.systemPrompt, /SafetyGate/);
 
@@ -654,7 +654,7 @@ async function run() {
 
         mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }) + '\n');
         const listRes = await waitMcpId(2);
-        assert.equal(listRes.result.tools.length, 10);
+        assert.equal(listRes.result.tools.length, 12);
 
         mcpProc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} }) + '\n');
         const resList = await waitMcpId(3);

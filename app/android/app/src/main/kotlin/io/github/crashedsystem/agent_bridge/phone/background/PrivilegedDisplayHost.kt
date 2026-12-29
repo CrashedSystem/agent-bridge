@@ -16,6 +16,7 @@ class PrivilegedDisplayHost private constructor(
 
     /**
      * Abstraction of one owner's isolated virtual display engine ([PrivilegedDisplayCore]).
+     * Extended methods have default fallbacks so lightweight test fakes remain concise.
      */
     interface DisplaySlot {
         fun create(width: Int, height: Int, densityDpi: Int): Bundle
@@ -27,6 +28,50 @@ class PrivilegedDisplayHost private constructor(
         fun key(keyCode: Int): Bundle
         fun handoffToMain(): Bundle
         fun release(): Bundle
+
+        fun tapWithOptions(
+            x: Float,
+            y: Float,
+            longPress: Boolean,
+            deadlineMs: Long,
+            expect: TargetExpectation?,
+            settleMs: Long,
+            skipRead: Boolean,
+        ): Bundle = tap(x, y, longPress, deadlineMs)
+
+        fun scrollWithOptions(
+            x1: Float,
+            y1: Float,
+            x2: Float,
+            y2: Float,
+            durationMs: Long,
+            settleMs: Long,
+            skipRead: Boolean,
+        ): Bundle = scroll(x1, y1, x2, y2, durationMs)
+
+        fun textWithOptions(
+            text: String,
+            submit: Boolean,
+            expect: TargetExpectation?,
+            settleMs: Long,
+            skipRead: Boolean,
+        ): Bundle = text(text, submit)
+
+        fun keyWithOptions(keyCode: Int, settleMs: Long, skipRead: Boolean): Bundle = key(keyCode)
+
+        fun coordinate(
+            gesture: String,
+            x: Float,
+            y: Float,
+            x2: Float,
+            y2: Float,
+            durationMs: Long,
+            deadlineMs: Long,
+        ): Bundle = when (gesture.lowercase()) {
+            "swipe" -> scroll(x, y, x2, y2, durationMs)
+            "long" -> tap(x, y, true, deadlineMs)
+            else -> tap(x, y, false, deadlineMs)
+        }
     }
 
     @Keep
@@ -96,7 +141,10 @@ class PrivilegedDisplayHost private constructor(
                 if (x.isNaN() || y.isNaN()) return Proto.errorBundle(Proto.ERROR.INVALID_ARGUMENT, "Missing tap x/y")
                 val longPress = request.getBoolean(Proto.KEY.LONG, false)
                 val deadlineMs = request.getLong(Proto.KEY.DEADLINE_MS, 0L)
-                slot.tap(x, y, longPress, deadlineMs)
+                val expect = parseTargetExpectation(request)
+                val settleMs = request.getLong(Proto.KEY.SETTLE_MS, 180L)
+                val skipRead = request.getBoolean(Proto.KEY.SKIP_READ, false)
+                slot.tapWithOptions(x, y, longPress, deadlineMs, expect, settleMs, skipRead)
             }
             Proto.OP.SCROLL -> {
                 val slot = requireExistingSlot(owner)
@@ -107,20 +155,39 @@ class PrivilegedDisplayHost private constructor(
                 if (x1.isNaN() || y1.isNaN() || x2.isNaN() || y2.isNaN()) {
                     return Proto.errorBundle(Proto.ERROR.INVALID_ARGUMENT, "Missing scroll coordinates")
                 }
-                val durationMs = request.getLong(Proto.KEY.DURATION_MS, 350L)
-                slot.scroll(x1, y1, x2, y2, durationMs)
+                val durationMs = request.getLong(Proto.KEY.DURATION_MS, 360L)
+                val settleMs = request.getLong(Proto.KEY.SETTLE_MS, 180L)
+                val skipRead = request.getBoolean(Proto.KEY.SKIP_READ, false)
+                slot.scrollWithOptions(x1, y1, x2, y2, durationMs, settleMs, skipRead)
             }
             Proto.OP.TEXT -> {
                 val slot = requireExistingSlot(owner)
                 val text = request.getString(Proto.KEY.TEXT) ?: ""
                 val submit = request.getBoolean(Proto.KEY.SUBMIT, false)
-                slot.text(text, submit)
+                val expect = parseTargetExpectation(request)
+                val settleMs = request.getLong(Proto.KEY.SETTLE_MS, 180L)
+                val skipRead = request.getBoolean(Proto.KEY.SKIP_READ, false)
+                slot.textWithOptions(text, submit, expect, settleMs, skipRead)
             }
             Proto.OP.KEY -> {
                 val slot = requireExistingSlot(owner)
                 val keyCode = request.getInt(Proto.KEY.KEY_CODE, -1)
                 if (keyCode <= 0) return Proto.errorBundle(Proto.ERROR.INVALID_ARGUMENT, "Invalid keyCode")
-                slot.key(keyCode)
+                val settleMs = request.getLong(Proto.KEY.SETTLE_MS, 180L)
+                val skipRead = request.getBoolean(Proto.KEY.SKIP_READ, false)
+                slot.keyWithOptions(keyCode, settleMs, skipRead)
+            }
+            Proto.OP.COORDINATE -> {
+                val slot = requireExistingSlot(owner)
+                val gesture = request.getString(Proto.KEY.GESTURE) ?: "tap"
+                val x = request.getFloat(Proto.KEY.X, Float.NaN)
+                val y = request.getFloat(Proto.KEY.Y, Float.NaN)
+                if (x.isNaN() || y.isNaN()) return Proto.errorBundle(Proto.ERROR.INVALID_ARGUMENT, "Missing coordinate x/y")
+                val x2 = request.getFloat(Proto.KEY.X2, x)
+                val y2 = request.getFloat(Proto.KEY.Y2, y)
+                val durationMs = request.getLong(Proto.KEY.DURATION_MS, 400L)
+                val deadlineMs = request.getLong(Proto.KEY.DEADLINE_MS, 0L)
+                slot.coordinate(gesture, x, y, x2, y2, durationMs, deadlineMs)
             }
             Proto.OP.HANDOFF_TO_MAIN -> {
                 val slot = requireExistingSlot(owner)
@@ -132,6 +199,19 @@ class PrivilegedDisplayHost private constructor(
             }
             else -> Proto.errorBundle(Proto.ERROR.INVALID_ARGUMENT, "Unknown op=$op")
         }
+    }
+
+    private fun parseTargetExpectation(request: Bundle): TargetExpectation? {
+        if (!request.getBoolean(Proto.KEY.VERIFY_TARGET, false)) return null
+        return TargetExpectation(
+            windowId = request.getInt(Proto.KEY.EXPECT_WINDOW_ID, 0),
+            left = request.getInt(Proto.KEY.EXPECT_LEFT, 0),
+            top = request.getInt(Proto.KEY.EXPECT_TOP, 0),
+            right = request.getInt(Proto.KEY.EXPECT_RIGHT, 0),
+            bottom = request.getInt(Proto.KEY.EXPECT_BOTTOM, 0),
+            viewId = request.getString(Proto.KEY.EXPECT_VIEW_ID).orEmpty(),
+            label = request.getString(Proto.KEY.EXPECT_LABEL).orEmpty(),
+        )
     }
 
     internal fun handleOpForTest(
@@ -242,7 +322,7 @@ class PrivilegedDisplayHost private constructor(
             res
         } catch (t: Throwable) {
             synchronized(lock) { releasePendingOwners.add(owner) }
-            Proto.errorBundle(Proto.ERROR.RELEASE_PENDING, "Release failed: ${t.message}")
+            Proto.errorBundle(Proto.ERROR.RELEASE_PENDING, "Release failed for owner=$owner: ${t.message}")
         }
     }
 }

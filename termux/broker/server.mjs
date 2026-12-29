@@ -15,7 +15,7 @@ import { listDirectory, readWorkspaceFile, searchWorkspaceFiles } from './worksp
 import { runShellCommand } from './terminal.mjs';
 import { FIXED_PHONE_TOOLS, PHONE_AGENT_PROMPT } from './phone-mcp.mjs';
 
-export const VERSION = '0.4.2';
+export const VERSION = '0.5.0';
 const DEFAULT_PORT = Number(process.env.AGENT_BRIDGE_PORT || 18791);
 const DEFAULT_RUNDIR = process.env.AGENT_BRIDGE_RUNDIR || path.join(os.homedir(), '.agent-bridge');
 
@@ -125,6 +125,7 @@ export async function startBroker({
       });
     }
     const callId = `ph_${crypto.randomUUID()}`;
+    const timeoutMs = name === 'run' || name === 'collect' ? 120_000 : 60_000;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         phonePending.delete(callId);
@@ -133,7 +134,7 @@ export async function startBroker({
           error: 'timeout',
           text: '기기 제어 응답 시간이 초과되었습니다. 자동 재시도하지 말고 screen()으로 상태를 확인하세요.',
         });
-      }, 60_000);
+      }, timeoutMs);
       timer.unref?.();
       phonePending.set(callId, { resolve, timer, client: activeClient });
       activeClient.sendJson({ type: 'phone.invoke', callId, name, args: args || {} });

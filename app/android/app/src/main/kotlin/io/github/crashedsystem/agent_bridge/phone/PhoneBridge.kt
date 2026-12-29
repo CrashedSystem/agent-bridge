@@ -140,6 +140,16 @@ class PhoneBridge(
                 }
                 return true
             }
+            "phoneEndTurn" -> {
+                worker.execute {
+                    try {
+                        display.endTurn()
+                    } catch (_: Throwable) {
+                    }
+                    mainHandler.post { result.success(true) }
+                }
+                return true
+            }
             "phoneToolCatalog" -> {
                 result.success(
                     mapOf(

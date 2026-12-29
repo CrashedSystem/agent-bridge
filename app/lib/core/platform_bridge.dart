@@ -429,4 +429,11 @@ class PlatformBridge {
       return false;
     }
   }
+
+  Future<void> endPhoneTurn() async {
+    if (!isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('phoneEndTurn');
+    } catch (_) {}
+  }
 }

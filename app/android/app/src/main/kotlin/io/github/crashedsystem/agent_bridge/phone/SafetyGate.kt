@@ -9,13 +9,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Native security gate enforcing hard safety boundaries independent of LLM prompts.
  *
- * Prompt injection defense is enforced here in Kotlin — NEVER delegated solely to system prompts:
+ * Ported from `dsh-Go`'s `SafetyGate.kt`:
  * - Blocks banking, brokerage, payment, wallet, password manager, and authenticator apps.
  * - Blocks protected Android system pages (Settings, PermissionController, PackageInstaller, SystemUI).
  * - Blocks self-interaction ([OWN_PACKAGE]) so the AI cannot tap its own approval card or settings.
  * - Blocks typing into password / OTP / PIN / card fields without logging secret values.
- * - Requires native user confirmation (`allow_once` / `allow_turn` / `cancel`, 30s timeout) for
- *   first app entry, sensitive actions, `submit=true`, and raw `tap_xy` coordinate input.
+ * - Waives `submit=true` confirmation for safe search widgets (`SearchView` / search inputs) while
+ *   still confirming real message sends, forms, sensitive taps, first app entry, and `tap_xy`.
  */
 class SafetyGate(
     private val ownPackage: String = Proto.APP_PACKAGE,
@@ -93,7 +93,9 @@ class SafetyGate(
             "com.pass.skt",
             "com.kt.ktauth",
             "com.lguplus.smartotp",
-            // Global finance / wallets / password managers / authenticators
+            // Global & CN finance / wallets / password managers / authenticators
+            "com.eg.android.AlipayGphone",
+            "com.unionpay",
             "com.google.android.apps.walletnfcrel",
             "com.google.android.apps.nbu.paisa.user",
             "com.paypal.android.p2pmobile",
@@ -119,6 +121,9 @@ class SafetyGate(
             "com.android.packageinstaller",
             "com.google.android.packageinstaller",
             "com.android.systemui",
+            "com.android.keychain",
+            "com.android.vpndialogs",
+            "com.android.certinstaller",
             "com.samsung.android.lool",
             "com.samsung.android.SettingsReceiver",
             "com.miui.securitycenter",
@@ -217,7 +222,25 @@ class SafetyGate(
         val combined = listOf(node.text, node.contentDescription, node.hintText)
             .filter { it.isNotBlank() }
             .joinToString(" ")
-        return BackgroundPolicy.containsSensitiveWord(combined)
+        return BackgroundPolicy.containsSensitiveWord(combined, node.viewId)
+    }
+
+    /**
+     * Search boxes (SearchView / search viewId / "검색" hint) are safe to submit with Enter
+     * without popping an approval card (ported from `dsh-Go`'s `isSearchInput`).
+     */
+    fun isSearchInput(node: RawUiNode?): Boolean {
+        if (node == null) return false
+        if (isSecretField(node)) return false
+        if (node.className.contains("SearchView", ignoreCase = true) ||
+            node.className.contains("SearchAutoComplete", ignoreCase = true)
+        ) {
+            return true
+        }
+        val vid = node.viewId.substringAfterLast('/').lowercase()
+        if (vid.contains("search") || vid.contains("query")) return true
+        val hint = listOf(node.hintText, node.contentDescription).joinToString(" ").lowercase()
+        return hint.contains("검색") || hint.contains("search") || hint.contains("찾기")
     }
 
     fun checkTap(packageName: String, label: String, node: RawUiNode?): GateVerdict {
@@ -231,7 +254,8 @@ class SafetyGate(
             )
         }
 
-        val sensitive = (node != null && isSensitiveNode(node)) || BackgroundPolicy.containsSensitiveWord(label)
+        val sensitive = (node != null && isSensitiveNode(node)) ||
+            BackgroundPolicy.containsSensitiveWord(label, node?.viewId.orEmpty())
         if (sensitive && !turnAllowedPackages.contains(packageName)) {
             return GateVerdict(
                 kind = DecisionKind.REQUIRE_APPROVAL,
@@ -253,11 +277,11 @@ class SafetyGate(
                 reason = "비밀번호·인증코드·카드번호 입력란에는 텍스트를 입력할 수 없습니다. 즉시 handoff 하세요.",
             )
         }
-        if (submit && !turnAllowedPackages.contains(packageName)) {
+        if (submit && !isSearchInput(targetNode) && !turnAllowedPackages.contains(packageName)) {
             return GateVerdict(
                 kind = DecisionKind.REQUIRE_APPROVAL,
                 reason = "submit=true로 입력을 즉시 제출합니다.",
-                approvalTitle = "입력 제출(전송/검색) 승인",
+                approvalTitle = "입력 제출(전송) 승인",
                 approvalDetail = "앱 '$packageName'의 입력창에 텍스트를 입력하고 즉시 제출할까요?",
             )
         }
